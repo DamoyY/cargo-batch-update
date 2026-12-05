@@ -1,0 +1,3 @@
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+inherent-impl-lint-scope = "file"
