@@ -1,25 +1,30 @@
 use crate::{Failure, Result, manifest::Inventory, output::Phase};
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
 use cargo::sources::source::Source;
 use error_stack::{Report, ResultExt as _};
 use semver::Version;
+mod batch;
 mod identity;
 mod query;
+mod registry;
 mod scope;
-mod sparse;
 pub(super) mod versions;
+pub(super) use batch::Batch;
 pub(super) use identity::Package;
-pub(super) use scope::Scopes;
+pub(super) use scope::{Scope, external_credentials};
 use versions::Release;
+#[derive(Clone)]
 pub(super) enum Observation {
-    Registry(Vec<Release>),
+    Registry(Arc<[Release]>),
     Git(String),
     Path(String, Version),
 }
-pub(super) struct Checks<'plan>(BTreeMap<&'plan Package, Result<Option<Observation>>>);
+type Check = core::result::Result<Option<Observation>, Arc<Report<Failure>>>;
+pub(super) struct Checks<'plan>(BTreeMap<&'plan Package, Check>);
 pub(super) type Sources<'context> = Vec<Box<dyn Source + 'context>>;
 impl<'plan> Checks<'plan> {
-    pub fn get(&self, package: &Package) -> Option<&Result<Option<Observation>>> {
+    pub fn get(&self, package: &Package) -> Option<&Check> {
         self.0.get(package)
     }
     pub fn len(&self) -> usize {
@@ -28,7 +33,7 @@ impl<'plan> Checks<'plan> {
             .filter(|check| !matches!(**check, Ok(None)))
             .count()
     }
-    pub fn into_failures(self) -> impl Iterator<Item = (&'plan Package, Report<Failure>)> {
+    pub fn into_failures(self) -> impl Iterator<Item = (&'plan Package, Arc<Report<Failure>>)> {
         self.0.into_iter().filter_map(|(package, result)| {
             let error = result.err()?;
             Some((package, error))
@@ -47,19 +52,19 @@ pub(super) fn fetch<'plan, 'workspace>(
     inventory: &Inventory<'workspace>,
     packages: &BTreeSet<&'plan Package>,
     progress: &Phase,
-    scopes: &mut Scopes<'workspace>,
+    batch: Option<&mut Batch<'plan, 'workspace>>,
 ) -> Result<(Checks<'plan>, Sources<'workspace>)> {
     if packages.is_empty() {
         return Ok((Checks(BTreeMap::new()), Vec::new()));
     }
     let workspace = inventory.workspace;
     let engine = &workspace.engine;
-    engine
+    let (observed, sources) = engine
         .diagnose(query::collect(
             engine.context(),
             packages.iter().copied(),
-            progress,
-            scopes,
+            query::Pass::Workspace { batch, progress },
         ))
-        .attach_with(|| workspace.root_manifest.display().to_string())
+        .attach_with(|| workspace.root_manifest.display().to_string())?;
+    Ok((Checks(observed.into_iter().collect()), sources))
 }

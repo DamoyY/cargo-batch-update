@@ -13,10 +13,14 @@ pub(super) use discover::discover;
 pub(super) struct Workspace {
     pub engine: Engine,
     pub root_manifest: PathBuf,
-    pub manifests: BTreeMap<PathBuf, Option<Member>>,
+    pub manifests: BTreeMap<PathBuf, ManifestInput>,
     pub lock_path: PathBuf,
     pub lock_destination: PathBuf,
     pub cargo_home: PathBuf,
+}
+pub(super) struct ManifestInput {
+    pub contents: String,
+    pub member: Option<Member>,
 }
 pub(super) struct Member {
     pub msrv: Option<Version>,
@@ -30,7 +34,10 @@ impl Workspace {
         key: &str,
         section: &Section,
     ) -> Option<PathBuf> {
-        let mut members = self.manifests.values().filter_map(Option::as_ref);
+        let mut members = self
+            .manifests
+            .values()
+            .filter_map(|manifest| manifest.member.as_ref());
         if *section == Section::Workspace {
             members.find_map(|entry| entry.dependency_path(key, None))
         } else {

@@ -6,6 +6,7 @@ use crate::{
     output::{self, Output, Phase, Summary},
 };
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use cargo::{resolver::Resolve, workspace::PackageId};
 use error_stack::Report;
 use rayon::prelude::*;
@@ -13,7 +14,7 @@ use std::path::Path;
 pub(super) type MemberLocks = BTreeMap<PackageId, Vec<PackageId>>;
 pub(super) struct Diagnostics<'plan> {
     lookups: usize,
-    lookup_errors: Vec<(&'plan Package, Report<Failure>)>,
+    lookup_errors: Vec<(&'plan Package, Arc<Report<Failure>>)>,
     reports: Vec<ManifestReport<'plan>>,
 }
 #[derive(Default)]

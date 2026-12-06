@@ -1,31 +1,30 @@
-use super::{Upgrade, check, locked::Previous, resolve};
+use super::{Upgrade, check, work};
 use crate::{
-    Failure, Result, engine,
-    lookup::{self, Package, Scopes},
+    Result,
+    lookup::{self, Package},
     manifest::Inventory,
     output::{Output, Phase, Summary},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
-use error_stack::Report;
 use indicatif::MultiProgress;
 use rayon::prelude::*;
 use std::path::Path;
-struct Job<'plan, 'workspace> {
-    index: usize,
-    inventory: &'plan Inventory<'workspace>,
-    packages: BTreeSet<&'plan Package>,
-    declarations: usize,
+pub(super) struct Job<'plan, 'workspace> {
+    pub index: usize,
+    pub inventory: &'plan Inventory<'workspace>,
+    pub packages: BTreeSet<&'plan Package>,
+    pub declarations: usize,
 }
-struct Outcome<'plan, 'workspace> {
-    index: usize,
-    inventory: &'plan Inventory<'workspace>,
-    diagnostics: Option<check::Diagnostics<'plan>>,
-    result: Result<Upgrade<'plan, 'workspace>>,
+pub(super) struct Outcome<'plan, 'workspace> {
+    pub index: usize,
+    pub inventory: &'plan Inventory<'workspace>,
+    pub diagnostics: Option<check::Diagnostics<'plan>>,
+    pub result: Result<Upgrade<'plan, 'workspace>>,
 }
-struct Progress {
-    lookups: Phase,
-    checks: Phase,
-    locks: Phase,
+pub(super) struct Progress {
+    pub lookups: Phase,
+    pub checks: Phase,
+    pub locks: Phase,
 }
 pub(super) fn plan<'plan, 'workspace>(
     inventories: &'plan [Inventory<'workspace>],
@@ -68,9 +67,18 @@ pub(super) fn plan<'plan, 'workspace>(
         let home = &job.inventory.workspace.cargo_home;
         by_cache.entry(home).or_default().push(job);
     }
+    let external_credentials = lookup::external_credentials();
     let mut outcomes: Vec<_> = by_cache
         .into_par_iter()
-        .flat_map_iter(|(_, batch)| plan_cache(&batch, incompatible, output.verbose(), &progress))
+        .flat_map_iter(|(_, cache_jobs)| {
+            work::plan(
+                cache_jobs,
+                incompatible,
+                output.verbose(),
+                external_credentials,
+                &progress,
+            )
+        })
         .collect();
     drop(progress);
     outcomes.sort_unstable_by_key(|outcome| outcome.index);
@@ -87,85 +95,6 @@ pub(super) fn plan<'plan, 'workspace>(
                     summary.workspace_failed(output, &inventory.workspace.root_manifest, &error);
                     None
                 }
-            }
-        })
-        .collect()
-}
-fn plan_cache<'plan, 'workspace>(
-    jobs: &[Job<'plan, 'workspace>],
-    incompatible: bool,
-    verbose: bool,
-    progress: &Progress,
-) -> Vec<Outcome<'plan, 'workspace>> {
-    let mut scopes = Scopes::new();
-    let mut assessments = Vec::with_capacity(jobs.len());
-    assessments.resize_with(jobs.len(), || None);
-    let pending = rayon::in_place_scope(|scope| {
-        jobs.iter()
-            .zip(&mut assessments)
-            .map(|(job, assessment)| {
-                let prepared = (|| {
-                    let workspace = job.inventory.workspace;
-                    let cargo = &workspace.engine;
-                    let native = cargo
-                        .diagnose(engine::workspace(&workspace.root_manifest, cargo.context()))?;
-                    let previous = Previous::read(workspace, &native)?;
-                    let (checks, sources) = lookup::fetch(
-                        job.inventory,
-                        &job.packages,
-                        &progress.lookups,
-                        &mut scopes,
-                    )?;
-                    let locked = check::member_locks(
-                        job.inventory,
-                        previous.resolved.as_ref().filter(|_| verbose),
-                    );
-                    scope.spawn(move |_| {
-                        *assessment = Some(check::inspect(
-                            job.inventory,
-                            checks,
-                            &locked,
-                            incompatible,
-                            verbose,
-                            &progress.checks,
-                        ));
-                    });
-                    Ok::<_, Report<Failure>>((native, previous, sources))
-                })();
-                prepared.inspect_err(|_error| {
-                    progress.lookups.advance_by(job.packages.len());
-                    progress.checks.advance_by(job.declarations);
-                })
-            })
-            .collect::<Vec<_>>()
-    });
-    jobs.iter()
-        .zip(pending)
-        .zip(assessments)
-        .map(|((job, prepared), assessment)| {
-            let mut diagnostics = None;
-            let result = (|| {
-                let (native, previous, sources) = prepared?;
-                let (edits, report) = assessment
-                    .ok_or_else(|| Report::new(Failure("dependency checks did not complete")))?;
-                let failed = report.failed();
-                diagnostics = Some(report);
-                if failed {
-                    return Err(Report::new(Failure("dependency checks failed")));
-                }
-                let lock = resolve::plan(&edits, &previous, sources, native)?;
-                Ok(Upgrade {
-                    edits,
-                    lock,
-                    snapshot: previous.snapshot,
-                })
-            })();
-            progress.locks.advance();
-            Outcome {
-                index: job.index,
-                inventory: job.inventory,
-                diagnostics,
-                result,
             }
         })
         .collect()

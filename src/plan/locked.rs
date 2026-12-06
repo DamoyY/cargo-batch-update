@@ -8,7 +8,6 @@ use cargo::{
 };
 use console::style;
 use error_stack::Report;
-use std::path::PathBuf;
 pub(super) struct Previous {
     pub snapshot: Snapshot,
     pub resolved: Option<Resolve>,
@@ -38,7 +37,7 @@ impl Previous {
     }
 }
 pub(super) struct LockEdit {
-    file: FileEdit,
+    contents: String,
     changes: Vec<Change>,
 }
 struct Change {
@@ -49,16 +48,14 @@ struct Change {
 }
 type Versions = BTreeMap<(String, SourceId), BTreeSet<String>>;
 impl LockEdit {
-    pub const fn file(&self) -> &FileEdit {
-        &self.file
+    pub fn file<'data>(&'data self, snapshot: &'data Snapshot) -> FileEdit<'data> {
+        FileEdit {
+            path: &snapshot.path,
+            previous: snapshot.contents.as_deref(),
+            contents: &self.contents,
+        }
     }
-    pub fn new(
-        path: PathBuf,
-        previous: Option<String>,
-        contents: String,
-        resolved: Option<&Resolve>,
-        next: &Resolve,
-    ) -> Self {
+    pub fn new(contents: String, resolved: Option<&Resolve>, next: &Resolve) -> Self {
         let mut before = resolved.map_or_else(BTreeMap::new, versions);
         let mut changes = Vec::new();
         for ((name, source), versions) in versions(next) {
@@ -83,21 +80,14 @@ impl LockEdit {
         changes.sort_unstable_by(|left, right| {
             (&left.name, left.source).cmp(&(&right.name, right.source))
         });
-        Self {
-            file: FileEdit {
-                path,
-                previous,
-                contents,
-            },
-            changes,
-        }
+        Self { contents, changes }
     }
-    pub fn print(&self, output: &Output) {
-        println!("{}", style(output.path(&self.file.path)).bold());
+    pub fn print(&self, snapshot: &Snapshot, output: &Output) {
+        println!("{}", style(output.path(&snapshot.path)).bold());
         if self.changes.is_empty() {
             println!(
                 "  {}",
-                if self.file.previous.is_some() {
+                if snapshot.contents.is_some() {
                     "Updated resolution"
                 } else {
                     "New lockfile"

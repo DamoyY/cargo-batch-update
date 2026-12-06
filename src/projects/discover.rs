@@ -1,6 +1,7 @@
 use super::{Workspace, inspect, parent};
 use crate::{
     Failure, Result,
+    engine::Engine,
     output::{Output, Phase, Summary},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -10,6 +11,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+struct Inputs {
+    index: usize,
+    manifests: Vec<PathBuf>,
+    probe: Option<Engine>,
+}
 pub(crate) fn discover(
     mut dirs: Vec<PathBuf>,
     list: Option<&Path>,
@@ -34,31 +40,37 @@ pub(crate) fn discover(
         .map(|dir| progress.completed(inspect::root(dir)))
         .collect();
     drop(progress);
-    let mut inputs_by_root = BTreeMap::<PathBuf, (usize, Vec<PathBuf>)>::new();
+    let mut inputs_by_root = BTreeMap::<PathBuf, Inputs>::new();
     for (index, (dir, result)) in dirs.iter().zip(roots).enumerate() {
         match result {
-            Ok((manifest, root)) => {
-                inputs_by_root
-                    .entry(root)
-                    .or_insert_with(|| (index, Vec::new()))
-                    .1
-                    .push(manifest);
+            Ok((manifest, root, probe)) => {
+                let grouped = inputs_by_root.entry(root).or_insert_with(|| Inputs {
+                    index,
+                    manifests: Vec::new(),
+                    probe: None,
+                });
+                grouped.manifests.push(manifest);
+                if grouped.probe.is_none() {
+                    grouped.probe = probe;
+                }
             }
             Err(error) => summary.input_failed(output, dir, &error),
         }
     }
     let mut groups: Vec<_> = inputs_by_root.into_iter().collect();
-    groups.sort_unstable_by_key(|entry| (entry.1).0);
+    groups.sort_unstable_by_key(|entry| entry.1.index);
     let opening = Phase::start("Open", groups.len(), "workspace");
     let inspected: Vec<_> = groups
-        .par_iter()
-        .map(|group| opening.completed(inspect::workspace(&group.0)))
+        .into_par_iter()
+        .map(|(root, inputs)| {
+            let result = opening.completed(inspect::workspace(&root, inputs.probe));
+            (root, inputs.manifests, result)
+        })
         .collect();
     drop(opening);
-    let workspaces = groups
+    let workspaces = inspected
         .into_iter()
-        .zip(inspected)
-        .filter_map(|((root, (_, inputs)), result)| match result {
+        .filter_map(|(root, inputs, result)| match result {
             Ok(workspace) => {
                 let mut selected = false;
                 for input in inputs {

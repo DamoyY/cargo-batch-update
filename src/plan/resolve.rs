@@ -25,8 +25,7 @@ pub(super) fn plan<'workspace>(
 ) -> Result<Option<LockEdit>> {
     let workspace = edits.inventory.workspace;
     let engine = &workspace.engine;
-    edits.inventory.verify()?;
-    previous.snapshot.verify()?;
+    edits.inventory.verify(|_| true)?;
     let root_edits = edits.manifests.get(workspace.root_manifest.as_path());
     if let Some(changes) = root_edits
         && changes
@@ -35,7 +34,7 @@ pub(super) fn plan<'workspace>(
             .any(|edit| edit.declaration.section.patch_name().is_some())
     {
         let mut patched = Engine::new(engine.context().cwd())?.with_proxy()?;
-        patched.update(|context| patches::project(context, changes))?;
+        patched.update(|context| patches::project(context, changes, &native))?;
         let patched_native = engine::workspace(&workspace.root_manifest, patched.context())?;
         return patched.diagnose(resolve_workspace(
             edits,
@@ -116,32 +115,39 @@ fn resolve_workspace<'context>(
         contents
     };
     snapshot.verify()?;
-    Ok(Some(LockEdit::new(
-        path,
-        snapshot.contents.clone(),
-        updated,
-        resolved,
-        &next,
-    )))
+    Ok(Some(LockEdit::new(updated, resolved, &next)))
 }
 fn project_requirements(
     workspace: &mut CargoWorkspace<'_>,
     edits: &WorkspaceEdits<'_, '_>,
     root_edits: Option<&ManifestEdits<'_, '_>>,
 ) -> Result<()> {
+    let root = &edits.inventory.workspace.root_manifest;
+    let expected_root = edits
+        .inventory
+        .manifests
+        .get(root.as_path())
+        .ok_or_else(|| {
+            Report::new(Failure("missing workspace root manifest"))
+                .attach(root.display().to_string())
+        })?;
+    unchanged(expected_root, workspace.root_maybe().contents())?;
     for package in workspace.members_mut() {
-        let path = projects::canonical(package.manifest_path())?;
-        let manifest = edits
-            .inventory
-            .manifests
-            .get(path.as_path())
-            .ok_or_else(|| {
+        let package_path = package.manifest_path();
+        let manifests = &edits.inventory.manifests;
+        let manifest = if let Some(entry) = manifests.get(package_path) {
+            entry
+        } else {
+            let path = projects::canonical(package_path)?;
+            manifests.get(path.as_path()).ok_or_else(|| {
                 Report::new(Failure(
                     "Cargo workspace members changed while planning the upgrade",
                 ))
                 .attach(path.display().to_string())
-            })?;
-        let changes = edits.manifests.get(path.as_path());
+            })?
+        };
+        unchanged(manifest, package.manifest().contents())?;
+        let changes = edits.manifests.get(manifest.path);
         if changes.is_none() && (root_edits.is_none() || manifest.inherited.is_empty()) {
             continue;
         }
@@ -156,6 +162,15 @@ fn project_requirements(
             });
         *package.manifest_mut().summary_mut() =
             engine::result(summary, "invalid planned dependency requirement")?;
+    }
+    Ok(())
+}
+fn unchanged(manifest: &Manifest<'_>, contents: Option<&str>) -> Result<()> {
+    if contents != Some(manifest.contents) {
+        return Err(
+            Report::new(Failure("project file changed while planning the upgrade"))
+                .attach(manifest.path.display().to_string()),
+        );
     }
     Ok(())
 }

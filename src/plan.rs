@@ -14,6 +14,7 @@ mod patches;
 mod resolve;
 mod schedule;
 mod status;
+mod work;
 mod write;
 struct ManifestEdits<'manifest, 'workspace> {
     manifest: &'manifest Manifest<'workspace>,
@@ -44,12 +45,17 @@ impl Upgrade<'_, '_> {
                 self.edits
                     .manifests
                     .par_iter()
-                    .map(|(_, edit)| write::manifest_edit(edit.manifest, &edit.edits))
+                    .map(|(_, edit)| {
+                        write::manifest_edit(edit.manifest, &edit.edits)
+                            .map(|contents| (edit.manifest, contents))
+                    })
                     .collect::<Result<Vec<_>>>()
             },
             || {
-                inventory.verify()?;
-                self.snapshot.verify()?;
+                inventory.verify(|path| !self.edits.manifests.contains_key(path))?;
+                if self.lock.is_none() {
+                    self.snapshot.verify()?;
+                }
                 let destination = files::destination(&self.snapshot.path)?;
                 if destination != inventory.workspace.lock_destination {
                     return Err(Report::new(Failure("Cargo lockfile destination changed"))
@@ -62,7 +68,12 @@ impl Upgrade<'_, '_> {
         let manifest_files = manifests?;
         let files = manifest_files
             .iter()
-            .chain(self.lock.iter().map(locked::LockEdit::file))
+            .map(|entry| write::FileEdit {
+                path: entry.0.path,
+                previous: Some(entry.0.contents),
+                contents: &entry.1,
+            })
+            .chain(self.lock.iter().map(|lock| lock.file(&self.snapshot)))
             .collect::<Vec<_>>();
         write::apply(&files)
     }
@@ -72,7 +83,7 @@ impl Upgrade<'_, '_> {
             summary.changes += change.edits.len();
         }
         if let Some(lock) = self.lock.as_ref() {
-            lock.print(output);
+            lock.print(&self.snapshot, output);
             summary.changed_lockfiles += 1;
         }
         summary.changed_files += self.edits.manifests.len();

@@ -4,7 +4,11 @@ use cargo::{CargoResult, GlobalContext, context::cargo_home, workspace::Workspac
 use cargo_util_terminal::{Shell, Verbosity};
 use error_stack::{Report, ResultExt as _};
 use hyper_util::client::proxy::matcher::Matcher;
-use std::{env, io, path::Path, sync::Mutex};
+use std::{
+    env, io,
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
 #[derive(Clone, Default)]
 struct Diagnostics(Arc<Mutex<Vec<u8>>>);
 impl io::Write for Diagnostics {
@@ -85,6 +89,7 @@ impl Engine {
     }
 }
 fn configure_proxy(context: &mut GlobalContext) -> Result<()> {
+    static SYSTEM_PROXY: OnceLock<Option<String>> = OnceLock::new();
     let configured: Option<String> = result(
         context.get(["http", "proxy"]),
         "could not load Cargo HTTP configuration",
@@ -106,8 +111,13 @@ fn configure_proxy(context: &mut GlobalContext) -> Result<()> {
     let endpoint = "https://index.crates.io/"
         .parse()
         .change_context(Failure("invalid default registry URL"))?;
-    if let Some(proxy) = Matcher::from_system().intercept(&endpoint) {
-        let value = toml_edit::Value::from(proxy.uri().to_string());
+    let system_proxy = SYSTEM_PROXY.get_or_init(|| {
+        Matcher::from_system()
+            .intercept(&endpoint)
+            .map(|intercept| intercept.uri().to_string())
+    });
+    if let Some(proxy) = system_proxy.as_deref() {
+        let value = toml_edit::Value::from(proxy);
         configure(context, &format!("http.proxy={value}"))?;
     }
     Ok(())

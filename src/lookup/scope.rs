@@ -1,18 +1,11 @@
-use super::sparse::Queries;
-use crate::{Result, engine};
-use alloc::{collections::BTreeMap, rc::Rc};
+use alloc::collections::BTreeMap;
 use cargo::{GlobalContext, config::ConfigValue};
 use std::{
-    collections::HashMap,
     env,
     path::{Path, PathBuf},
 };
-pub(crate) struct Scopes<'context> {
-    groups: HashMap<Scope<'context>, Rc<Queries>>,
-    external_credentials: bool,
-}
 #[derive(Eq, Hash, PartialEq)]
-struct Scope<'context> {
+pub(crate) struct Scope<'context> {
     home: &'context Path,
     certificate: Option<PathBuf>,
     proxy_certificate: Option<PathBuf>,
@@ -31,30 +24,26 @@ enum Value<'context> {
     List(Vec<Setting<'context>>),
     Table(BTreeMap<&'context str, Setting<'context>>),
 }
-impl<'context> Scopes<'context> {
-    pub fn new() -> Self {
-        Self {
-            groups: HashMap::new(),
-            external_credentials: env::vars_os().any(|(key, _)| {
-                let name = key.to_string_lossy().to_ascii_uppercase();
-                name == "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS"
-                    || name == "CARGO_REGISTRY_CREDENTIAL_PROVIDER"
-                    || (name.starts_with("CARGO_REGISTRIES_")
-                        && name.ends_with("_CREDENTIAL_PROVIDER"))
-            }),
-        }
-    }
-    pub(super) fn queries(
-        &mut self,
+pub(crate) fn external_credentials() -> bool {
+    env::vars_os().any(|(key, _)| {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        name == "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS"
+            || name == "CARGO_REGISTRY_CREDENTIAL_PROVIDER"
+            || (name.starts_with("CARGO_REGISTRIES_") && name.ends_with("_CREDENTIAL_PROVIDER"))
+    })
+}
+impl<'context> Scope<'context> {
+    pub fn for_context(
         context: &'context GlobalContext,
-    ) -> Result<Option<Rc<Queries>>> {
-        if self.external_credentials
+        uses_external_credentials: bool,
+    ) -> Option<Self> {
+        if uses_external_credentials
             || !context.network_allowed()
             || context.cli_unstable().no_index_update
         {
-            return Ok(None);
+            return None;
         }
-        let config = engine::result(context.config(), "could not load Cargo configuration")?;
+        let config = context.config().ok()?;
         let values = config.values();
         if values.get("registry").is_some_and(|registry| {
             credential_provider(registry)
@@ -66,13 +55,10 @@ impl<'context> Scopes<'context> {
                 entries.values().any(credential_provider)
             })
         }) {
-            return Ok(None);
+            return None;
         }
-        let http = engine::result(
-            context.http_config(),
-            "could not load Cargo HTTP configuration",
-        )?;
-        let scope = Scope {
+        let http = context.http_config().ok()?;
+        Some(Self {
             home: context.cargo_home().as_path_unlocked(),
             certificate: http.cainfo.as_ref().map(|path| path.resolve(context.cwd())),
             proxy_certificate: http
@@ -83,8 +69,7 @@ impl<'context> Scopes<'context> {
                 .iter()
                 .map(|(key, value)| (key.as_str(), Setting::new(value)))
                 .collect(),
-        };
-        Ok(Some(Rc::clone(self.groups.entry(scope).or_default())))
+        })
     }
 }
 fn credential_provider(value: &ConfigValue) -> bool {

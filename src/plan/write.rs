@@ -2,57 +2,62 @@ use super::Edit;
 use crate::{Failure, Result, files::verify, manifest::Manifest, projects};
 use error_stack::{Report, ResultExt as _};
 use rayon::prelude::*;
-use std::{
-    fs,
-    io::Write as _,
-    path::{Path, PathBuf},
-};
+use std::{fs, io::Write as _, path::Path};
 use tempfile::NamedTempFile;
-pub(super) struct FileEdit {
-    pub path: PathBuf,
-    pub previous: Option<String>,
-    pub contents: String,
+pub(super) struct FileEdit<'data> {
+    pub path: &'data Path,
+    pub previous: Option<&'data str>,
+    pub contents: &'data str,
 }
-pub(super) fn manifest_edit(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Result<FileEdit> {
-    let mut contents = manifest.contents.clone();
-    let mut reverse_order: Vec<_> = edits.iter().collect();
-    reverse_order.sort_unstable_by_key(|edit| core::cmp::Reverse(edit.requirement.span.start));
-    for edit in reverse_order {
+pub(super) fn manifest_edit(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Result<String> {
+    let mut contents = String::with_capacity(manifest.contents.len());
+    let mut ordered: Vec<_> = edits.iter().collect();
+    ordered.sort_unstable_by_key(|edit| edit.requirement.span.start);
+    let mut cursor = 0;
+    for edit in ordered {
         let span = &edit.requirement.span;
-        let original = manifest.contents.get(span.clone()).ok_or_else(|| {
+        let invalid = || {
             Report::new(Failure("invalid TOML value span")).attach(format!(
                 "{} {}",
                 manifest.path.display(),
                 edit.declaration
             ))
-        })?;
+        };
+        let prefix = manifest
+            .contents
+            .get(cursor..span.start)
+            .ok_or_else(invalid)?;
+        let original = manifest.contents.get(span.clone()).ok_or_else(invalid)?;
         let quote = if original.starts_with('\'') {
             '\''
         } else {
             '"'
         };
-        contents.replace_range(span.clone(), &format!("{quote}{}{quote}", edit.replacement));
+        contents.push_str(prefix);
+        contents.push(quote);
+        contents.push_str(&edit.replacement);
+        contents.push(quote);
+        cursor = span.end;
     }
-    Ok(FileEdit {
-        path: manifest.path.to_path_buf(),
-        previous: Some(manifest.contents.clone()),
-        contents,
-    })
+    let remaining = manifest.contents.get(cursor..).ok_or_else(|| {
+        Report::new(Failure("invalid TOML value span")).attach(manifest.path.display().to_string())
+    })?;
+    contents.push_str(remaining);
+    Ok(contents)
 }
-pub(super) fn apply(edits: &[&FileEdit]) -> Result<()> {
+pub(super) fn apply(edits: &[FileEdit<'_>]) -> Result<()> {
     let prepared = edits
         .par_iter()
-        .map(|&edit| {
-            verify(&edit.path, edit.previous.as_deref())?;
-            stage(&edit.path, edit.previous.is_some(), &edit.contents)
-                .map(|pending| (edit, pending))
+        .map(|edit| {
+            verify(edit.path, edit.previous)?;
+            stage(edit.path, edit.previous.is_some(), edit.contents).map(|pending| (edit, pending))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut applied = Vec::new();
     for (edit, pending) in prepared {
         let result = (|| {
-            verify(&edit.path, edit.previous.as_deref())?;
-            persist(pending, &edit.path, edit.previous.is_some())
+            verify(edit.path, edit.previous)?;
+            persist(pending, edit.path, edit.previous.is_some())
         })();
         if let Err(error) = result {
             let mut failure = error.expand();
@@ -68,14 +73,14 @@ pub(super) fn apply(edits: &[&FileEdit]) -> Result<()> {
     }
     Ok(())
 }
-fn restore(edit: &FileEdit) -> Result<()> {
-    verify(&edit.path, Some(&edit.contents))?;
-    if let Some(previous) = edit.previous.as_deref() {
-        let pending = stage(&edit.path, true, previous)?;
-        verify(&edit.path, Some(&edit.contents))?;
-        persist(pending, &edit.path, true)?;
+fn restore(edit: &FileEdit<'_>) -> Result<()> {
+    verify(edit.path, Some(edit.contents))?;
+    if let Some(previous) = edit.previous {
+        let pending = stage(edit.path, true, previous)?;
+        verify(edit.path, Some(edit.contents))?;
+        persist(pending, edit.path, true)?;
     } else {
-        fs::remove_file(&edit.path)
+        fs::remove_file(edit.path)
             .change_context(Failure("could not remove newly created project file"))
             .attach_with(|| edit.path.display().to_string())?;
     }

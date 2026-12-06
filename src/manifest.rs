@@ -20,10 +20,14 @@ pub(super) struct Inventory<'workspace> {
     pub manifests: BTreeMap<&'workspace Path, Manifest<'workspace>>,
 }
 impl Inventory<'_> {
-    pub fn verify(&self) -> Result<()> {
+    pub fn verify<F>(&self, include: F) -> Result<()>
+    where
+        F: Fn(&Path) -> bool + Sync,
+    {
         self.manifests
             .par_iter()
-            .try_for_each(|(_, manifest)| files::verify(manifest.path, Some(&manifest.contents)))
+            .filter(|entry| include(entry.1.path))
+            .try_for_each(|(_, manifest)| files::verify(manifest.path, Some(manifest.contents)))
     }
 }
 pub(super) fn read<'workspace>(
@@ -44,8 +48,8 @@ pub(super) fn read<'workspace>(
                 workspace
                     .manifests
                     .par_iter()
-                    .map(|(path, member)| {
-                        let result = scan::read(path, member.as_ref(), workspace, engine.context());
+                    .map(|(path, input)| {
+                        let result = scan::read(path, input, workspace, engine.context());
                         progress
                             .completed(result)
                             .map(|manifest| (path.as_path(), manifest))
@@ -76,7 +80,7 @@ pub(super) fn read<'workspace>(
 }
 pub(super) struct Manifest<'workspace> {
     pub path: &'workspace Path,
-    pub contents: String,
+    pub contents: &'workspace str,
     pub declarations: Vec<Declaration>,
     pub member: Option<&'workspace Member>,
     pub inherited: BTreeMap<String, Vec<Section>>,

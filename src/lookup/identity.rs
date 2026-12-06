@@ -4,14 +4,41 @@ use cargo::{
     util::IntoUrl as _,
     workspace::{GitReference, SourceId},
 };
+use core::hash::{Hash, Hasher};
 use std::path::Path;
 use toml_edit::Item;
+#[derive(Clone, Copy, Eq)]
+pub(super) struct FullSource(pub SourceId);
+impl PartialEq for FullSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.full_eq(other.0)
+    }
+}
+impl Hash for FullSource {
+    fn hash<H>(&self, state: &mut H)
+    where
+        H: Hasher,
+    {
+        self.0.full_hash(state);
+    }
+}
+#[derive(Eq, Hash, PartialEq)]
+pub(super) struct PackageKey<'package> {
+    source: FullSource,
+    name: &'package str,
+}
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Package {
     pub name: String,
     pub source: SourceId,
 }
 impl Package {
+    pub(super) const fn key(&self) -> PackageKey<'_> {
+        PackageKey {
+            source: FullSource(self.source),
+            name: self.name.as_str(),
+        }
+    }
     pub fn new(
         key: &str,
         item: &Item,

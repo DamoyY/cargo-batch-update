@@ -1,14 +1,14 @@
-use super::{Member, Workspace, canonical, parent};
+use super::{ManifestInput, Member, Workspace, canonical, parent};
 use crate::{
-    Result,
+    Failure, Result,
     engine::{self, Engine},
     files,
     lookup::versions,
 };
 use alloc::collections::BTreeMap;
-use error_stack::ResultExt as _;
+use error_stack::{Report, ResultExt as _};
 use std::path::{Path, PathBuf};
-pub(super) fn root(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(super) fn root(dir: &Path) -> Result<(PathBuf, PathBuf, Option<Engine>)> {
     let path = canonical(&dir.join("Cargo.toml"))?;
     let probe = Engine::new(parent(&path)?)?;
     let root_path = probe
@@ -21,10 +21,13 @@ pub(super) fn root(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         Some(found) if found != path => canonical(&found)?,
         _ => path.clone(),
     };
-    Ok((path, root))
+    let engine = (path == root).then_some(probe);
+    Ok((path, root, engine))
 }
-pub(super) fn workspace(root_manifest: &Path) -> Result<Workspace> {
-    let engine = Engine::new(parent(root_manifest)?)?.with_proxy()?;
+pub(super) fn workspace(root_manifest: &Path, probe: Option<Engine>) -> Result<Workspace> {
+    let engine = probe
+        .map_or_else(|| Engine::new(parent(root_manifest)?), Ok)?
+        .with_proxy()?;
     let (manifests, lock_path) = engine.diagnose((|| {
         let workspace = engine::workspace(root_manifest, engine.context())?;
         let lock_path = workspace.lock_root().as_path_unlocked().join("Cargo.lock");
@@ -35,9 +38,25 @@ pub(super) fn workspace(root_manifest: &Path) -> Result<Workspace> {
                 id: package.package_id(),
                 dependencies: package.dependencies().to_vec(),
             };
-            manifests.insert(canonical(package.manifest_path())?, Some(member));
+            let path = canonical(package.manifest_path())?;
+            let contents = manifest_contents(package.manifest().contents(), &path)?;
+            manifests.insert(
+                path,
+                ManifestInput {
+                    contents,
+                    member: Some(member),
+                },
+            );
         }
-        manifests.entry(root_manifest.to_owned()).or_insert(None);
+        if !manifests.contains_key(root_manifest) {
+            manifests.insert(
+                root_manifest.to_owned(),
+                ManifestInput {
+                    contents: manifest_contents(workspace.root_maybe().contents(), root_manifest)?,
+                    member: None,
+                },
+            );
+        }
         Ok((manifests, lock_path))
     })())?;
     let lock_destination = files::destination(&lock_path)?;
@@ -49,5 +68,11 @@ pub(super) fn workspace(root_manifest: &Path) -> Result<Workspace> {
         lock_path,
         lock_destination,
         cargo_home,
+    })
+}
+fn manifest_contents(contents: Option<&str>, path: &Path) -> Result<String> {
+    contents.map(str::to_owned).ok_or_else(|| {
+        Report::new(Failure("Cargo did not preserve the manifest contents"))
+            .attach(path.display().to_string())
     })
 }

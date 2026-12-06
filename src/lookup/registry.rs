@@ -1,3 +1,4 @@
+use super::identity::FullSource;
 use alloc::{rc::Rc, vec::Vec};
 use cargo::{
     CargoResult,
@@ -5,12 +6,10 @@ use cargo::{
         IndexSummary,
         source::{MaybePackage, QueryKind, Source},
     },
+    util::{VersionReqMatchMode, interning::InternedString},
     workspace::{Dependency, Package, PackageId, SourceId},
 };
-use core::{
-    cell::RefCell,
-    hash::{Hash, Hasher},
-};
+use core::cell::RefCell;
 use futures::future::LocalBoxFuture;
 use std::collections::HashMap;
 #[derive(Default)]
@@ -19,28 +18,13 @@ pub(super) struct Queries(RefCell<HashMap<Query, Rc<[IndexSummary]>>>);
 struct Query {
     source: FullSource,
     replacement: FullSource,
-    dependency: Dependency,
+    name: InternedString,
 }
-#[derive(Eq)]
-struct FullSource(SourceId);
-impl PartialEq for FullSource {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.full_eq(other.0)
-    }
-}
-impl Hash for FullSource {
-    fn hash<H>(&self, state: &mut H)
-    where
-        H: Hasher,
-    {
-        self.0.full_hash(state);
-    }
-}
-pub(super) struct Sparse<'context> {
+pub(super) struct Registry<'context> {
     source: Box<dyn Source + 'context>,
     queries: Rc<Queries>,
 }
-impl<'context> Sparse<'context> {
+impl<'context> Registry<'context> {
     pub const fn new(source: Box<dyn Source + 'context>, queries: Rc<Queries>) -> Self {
         Self { source, queries }
     }
@@ -48,22 +32,23 @@ impl<'context> Sparse<'context> {
         clippy::future_not_send,
         reason = "The index cache is shared by Cargo sources on the calling thread"
     )]
-    async fn exact(&self, dependency: &Dependency) -> CargoResult<Rc<[IndexSummary]>> {
+    async fn versions(&self, name: InternedString) -> CargoResult<Rc<[IndexSummary]>> {
         let key = Query {
             source: FullSource(self.source_id()),
             replacement: FullSource(self.replaced_source_id()),
-            dependency: dependency.clone(),
+            name,
         };
         let existing = self.queries.0.borrow().get(&key).cloned();
         if let Some(entries) = existing {
             return Ok(entries);
         }
-        let entries = Rc::from(self.source.query_vec(dependency, QueryKind::Exact).await?);
+        let query = Dependency::parse(name, None, self.source_id())?;
+        let entries = Rc::from(self.source.query_vec(&query, QueryKind::Exact).await?);
         self.queries.0.borrow_mut().insert(key, Rc::clone(&entries));
         Ok(entries)
     }
 }
-impl Source for Sparse<'_> {
+impl Source for Registry<'_> {
     fn source_id(&self) -> SourceId {
         self.source.source_id()
     }
@@ -92,10 +77,17 @@ impl Source for Sparse<'_> {
             if kind != QueryKind::Exact
                 || dep.source_id().has_precise()
                 || dep.version_req().is_locked()
+                || dep.version_req().is_precise()
+                || !dep.source_id().full_eq(self.source_id())
             {
                 return self.source.query(dep, kind, f).await;
             }
-            self.exact(dep).await?.iter().cloned().for_each(f);
+            self.versions(dep.package_name())
+                .await?
+                .iter()
+                .filter(|entry| dep.matches_id(entry.package_id(), VersionReqMatchMode::Default))
+                .cloned()
+                .for_each(f);
             Ok(())
         })
     }

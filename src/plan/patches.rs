@@ -1,22 +1,23 @@
 use super::ManifestEdits;
 use crate::{Failure, Result, engine};
-use cargo::{GlobalContext, util::IntoUrl as _, workspace::PatchLocation};
+use cargo::{
+    GlobalContext,
+    util::IntoUrl as _,
+    workspace::{PatchLocation, Workspace},
+};
 use error_stack::{Report, ResultExt as _};
 use toml_edit::{Document, Item, Key, Value};
-pub(super) fn project(context: &mut GlobalContext, changes: &ManifestEdits<'_, '_>) -> Result<()> {
-    let mut edits = changes
+pub(super) fn project(
+    context: &mut GlobalContext,
+    changes: &ManifestEdits<'_, '_>,
+    workspace: &Workspace<'_>,
+) -> Result<()> {
+    let edits = changes
         .edits
         .iter()
-        .filter_map(|edit| Some((edit.declaration.section.patch_name()?, edit)))
-        .peekable();
-    if edits.peek().is_none() {
-        return Ok(());
-    }
-    let patches = {
-        let workspace = engine::workspace(changes.manifest.path, context)?;
-        engine::result(workspace.root_patch(), "could not load Cargo patches")?
-    };
-    let document = Document::parse(&*changes.manifest.contents)
+        .filter_map(|edit| Some((edit.declaration.section.patch_name()?, edit)));
+    let patches = engine::result(workspace.root_patch(), "could not load Cargo patches")?;
+    let document = Document::parse(changes.manifest.contents)
         .change_context(Failure("could not read planned Cargo patches"))?;
     for (source, edit) in edits {
         let url = source_url(source, context)?;

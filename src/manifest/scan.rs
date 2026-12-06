@@ -2,14 +2,14 @@ use super::{Declaration, Manifest, Requirement, Section};
 use crate::{
     Failure, Result,
     lookup::Package,
-    projects::{self, Member, Workspace},
+    projects::{self, ManifestInput, Member, Workspace},
 };
 use alloc::collections::BTreeMap;
 use cargo::GlobalContext;
 use cargo_platform::Platform;
 use error_stack::ResultExt as _;
 use semver::Version;
-use std::{fs, path::Path};
+use std::path::Path;
 use toml_edit::{Document, Item, TableLike};
 const TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 struct Scanner<'workspace, 'context> {
@@ -22,14 +22,13 @@ struct Scanner<'workspace, 'context> {
 }
 pub(crate) fn read<'workspace>(
     path: &'workspace Path,
-    member: Option<&'workspace Member>,
+    input: &'workspace ManifestInput,
     workspace: &'workspace Workspace,
     context: &GlobalContext,
 ) -> Result<Manifest<'workspace>> {
-    let contents = fs::read_to_string(path)
-        .change_context(Failure("could not read Cargo.toml"))
-        .attach_with(|| path.display().to_string())?;
-    let document = Document::parse(contents.as_str())
+    let contents = input.contents.as_str();
+    let member = input.member.as_ref();
+    let document = Document::parse(contents)
         .change_context(Failure("could not parse Cargo.toml"))
         .attach_with(|| path.display().to_string())?;
     let folder = projects::parent(path)?;
@@ -62,7 +61,7 @@ pub(crate) fn read<'workspace>(
         let minimum_msrv = workspace
             .manifests
             .values()
-            .filter_map(Option::as_ref)
+            .filter_map(|entry| entry.member.as_ref())
             .filter_map(|entry| entry.msrv.as_ref())
             .min();
         scanner.table(shared, &Section::Workspace, minimum_msrv)?;
