@@ -1,31 +1,66 @@
 use crate::{
-    Failure, Result,
-    lookup::sources::Package,
-    projects::{Member, Workspace},
+    Failure, Result, engine, files,
+    lookup::Package,
+    output::Phase,
+    projects::{self, Member, Workspace},
 };
 use alloc::collections::BTreeMap;
 use cargo::workspace::Dependency;
 use core::{fmt, ops::Range};
 use error_stack::{Report, ResultExt as _};
 use semver::{Version, VersionReq};
-use std::path::PathBuf;
+use std::path::Path;
 use toml_edit::Item;
 mod scan;
 mod section;
-pub(super) use scan::read;
 pub(super) use section::Section;
+pub(super) struct Inventory<'workspace> {
+    pub workspace: &'workspace Workspace,
+    pub manifests: BTreeMap<&'workspace Path, Manifest<'workspace>>,
+}
+impl Inventory<'_> {
+    pub fn verify(&self) -> Result<()> {
+        for manifest in self.manifests.values() {
+            files::verify(manifest.path, Some(&manifest.contents))?;
+        }
+        self.workspace.lockfile.verify()
+    }
+}
+pub(super) fn read(workspaces: &[Workspace]) -> Result<Vec<Inventory<'_>>> {
+    let total = workspaces
+        .iter()
+        .map(|workspace| workspace.manifests.len())
+        .sum();
+    let progress = Phase::start("Read", total, "manifest");
+    workspaces
+        .iter()
+        .map(|workspace| {
+            let root = projects::parent(&workspace.root_manifest)?;
+            let manifests = engine::run(root, |context| {
+                workspace
+                    .manifests
+                    .iter()
+                    .map(|(path, member)| {
+                        let manifest = scan::read(path, member.as_ref(), workspace, context)?;
+                        Ok((path.as_path(), progress.completed(manifest)))
+                    })
+                    .collect()
+            })?;
+            Ok(Inventory {
+                workspace,
+                manifests,
+            })
+        })
+        .collect()
+}
 pub(super) struct Manifest<'workspace> {
-    pub path: PathBuf,
+    pub path: &'workspace Path,
     pub contents: String,
     pub declarations: Vec<Declaration>,
-    pub workspace: &'workspace Workspace,
     pub member: Option<&'workspace Member>,
     pub inherited: BTreeMap<String, Vec<Section>>,
 }
 impl Manifest<'_> {
-    pub const fn offline(&self) -> bool {
-        matches!(self.workspace.config.net.offline, Some(true))
-    }
     pub fn inherits(&self, key: &str, dependency: &Dependency) -> bool {
         self.inherited
             .get(key)

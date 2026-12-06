@@ -1,8 +1,7 @@
 use super::ManifestEdits;
 use crate::{Failure, Result, engine};
-use cargo::{GlobalContext, workspace::PatchLocation};
+use cargo::{GlobalContext, util::IntoUrl as _, workspace::PatchLocation};
 use error_stack::{Report, ResultExt as _};
-use reqwest::Url;
 use toml_edit::{Document, Item, Key, Value};
 pub(super) fn project(context: &mut GlobalContext, changes: &ManifestEdits<'_, '_>) -> Result<()> {
     let mut edits = changes
@@ -14,7 +13,7 @@ pub(super) fn project(context: &mut GlobalContext, changes: &ManifestEdits<'_, '
         return Ok(());
     }
     let patches = {
-        let workspace = engine::workspace(&changes.manifest.path, context)?;
+        let workspace = engine::workspace(changes.manifest.path, context)?;
         engine::result(workspace.root_patch(), "could not load Cargo patches")?
     };
     let document = Document::parse(&*changes.manifest.contents)
@@ -22,11 +21,13 @@ pub(super) fn project(context: &mut GlobalContext, changes: &ManifestEdits<'_, '
     for (source, edit) in edits {
         let url = source_url(source, context)?;
         let key = &edit.declaration.key;
-        if patches.get(&url).is_some_and(|entries| {
-            entries.iter().any(|patch| {
-                patch.dep.name_in_toml().as_str() == key
-                    && matches!(patch.loc, PatchLocation::Config(_))
-            })
+        if patches.iter().any(|(address, entries)| {
+            address.as_str() == url && {
+                entries.iter().any(|patch| {
+                    patch.dep.name_in_toml().as_str() == key
+                        && matches!(patch.loc, PatchLocation::Config(_))
+                })
+            }
         }) {
             continue;
         }
@@ -48,17 +49,16 @@ pub(super) fn project(context: &mut GlobalContext, changes: &ManifestEdits<'_, '
     }
     Ok(())
 }
-fn source_url(source: &str, context: &GlobalContext) -> Result<Url> {
+fn source_url(source: &str, context: &GlobalContext) -> Result<String> {
     if source == "crates-io" {
-        return "https://github.com/rust-lang/crates.io-index"
-            .parse()
-            .change_context(Failure("invalid crates.io index URL"));
+        return Ok(cargo::sources::CRATES_IO_INDEX.to_owned());
     }
-    if let Ok(url) = Url::parse(source) {
-        return Ok(url);
+    if let Ok(url) = source.into_url() {
+        return Ok(url.to_string());
     }
     engine::result(
         context.get_registry_index(source),
         "could not identify patched Cargo source",
     )
+    .map(|url| url.to_string())
 }

@@ -4,6 +4,7 @@ extern crate alloc;
 use core::fmt;
 use std::{env, path::PathBuf, process::ExitCode};
 mod engine;
+mod files;
 mod lookup;
 mod manifest;
 mod output;
@@ -62,23 +63,6 @@ fn main() -> ExitCode {
 fn run(options: Options) -> Result<ExitCode> {
     let output = output::Output::new(options.verbose)?;
     let workspaces = projects::discover(options.projects, options.list.as_deref())?;
-    let count = workspaces
-        .iter()
-        .map(|workspace| workspace.manifests.len())
-        .sum();
-    let reading = output::Phase::start("Read", count, "manifest");
-    let mut manifests = Vec::with_capacity(count);
-    for workspace in &workspaces {
-        for (path, member) in &workspace.manifests {
-            manifests.push(reading.completed(manifest::read(path, member.as_ref(), workspace)?));
-        }
-    }
-    drop(reading);
-    plan::execute(
-        &workspaces,
-        &manifests,
-        options.dry_run,
-        options.incompatible,
-        &output,
-    )
+    let inventories = manifest::read(&workspaces)?;
+    plan::execute(&inventories, options.dry_run, options.incompatible, &output)
 }

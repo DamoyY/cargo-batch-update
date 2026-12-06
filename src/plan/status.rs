@@ -1,18 +1,19 @@
 use crate::{
     Failure, Result,
-    lookup::{self, Observation, sources::Source, versions},
-    manifest::{Declaration, Manifest, Requirement, Section},
+    lookup::{Observation, versions},
+    manifest::{Declaration, Inventory, Manifest, Requirement, Section},
     output::{self, Output},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use error_stack::Report;
 pub(super) fn inspect(
+    inventory: &Inventory<'_>,
     manifest: &Manifest<'_>,
     declaration: &Declaration,
-    manifests: &[Manifest<'_>],
     snapshot: &Observation,
     incompatible: bool,
-) -> Result<(String, Option<String>)> {
+    verbose: bool,
+) -> Result<(Option<String>, Option<String>)> {
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "Inspection borrows lookup results shared across manifests"
@@ -28,24 +29,26 @@ pub(super) fn inspect(
                 declaration.msrv.as_ref(),
                 incompatible,
             );
-            let locked = locks(manifest, declaration, manifests, false)?;
-            let available = latest.map_or_else(
-                || "no eligible stable release".to_owned(),
-                |release| format!("latest eligible {}", release.version),
-            );
             (
-                format!("requires {}, {locked}, {available}", requirement.text),
+                verbose.then(|| {
+                    let locked = locks(inventory, manifest, declaration);
+                    let available = latest.map_or_else(
+                        || "no eligible stable release".to_owned(),
+                        |release| format!("latest eligible {}", release.version),
+                    );
+                    format!("requires {}, {locked}, {available}", requirement.text)
+                }),
                 latest.and_then(|release| versions::upgrade(requirement, &release.version)),
             )
         }
-        Observation::Git(heads) => {
-            let Source::Git(ref_id) = &declaration.package.source else {
-                return Err(Report::new(Failure("Git dependency has no source ID")));
-            };
-            let current = lookup::revision(ref_id, heads)?;
-            let locked = locks(manifest, declaration, manifests, true)?;
-            (format!("{ref_id}, {locked}, Git reference {current}"), None)
-        }
+        Observation::Git(current) => (
+            verbose.then(|| {
+                let source = declaration.package.source;
+                let locked = locks(inventory, manifest, declaration);
+                format!("{source}, {locked}, Git reference {current}")
+            }),
+            None,
+        ),
         Observation::Path(name, version) => {
             if name != &declaration.package.name {
                 return Err(
@@ -62,79 +65,67 @@ pub(super) fn inspect(
                 ))
                 .attach(format!("requires {}, found {version}", requirement.text)));
             }
-            (format!("local version {version}"), None)
+            (verbose.then(|| format!("local version {version}")), None)
         }
     };
     Ok((status, replacement))
 }
-fn locks(
-    manifest: &Manifest<'_>,
-    declaration: &Declaration,
-    manifests: &[Manifest<'_>],
-    git: bool,
-) -> Result<String> {
+fn locks(inventory: &Inventory<'_>, manifest: &Manifest<'_>, declaration: &Declaration) -> String {
     let mut values = BTreeSet::new();
-    for owner in owners(manifest, declaration, manifests) {
+    let source = declaration.package.source;
+    let shared = declaration.section == Section::Workspace;
+    let workspace_owners = shared.then(|| {
+        inventory
+            .manifests
+            .values()
+            .filter(|owner| owner.inherited.contains_key(&declaration.key))
+    });
+    let direct_owner = (!shared).then_some(manifest);
+    for owner in direct_owner
+        .into_iter()
+        .chain(workspace_owners.into_iter().flatten())
+    {
         let Some(member) = owner.member else {
             continue;
         };
         for dependency in &member.locked {
-            let Some(source) = dependency.source.as_ref() else {
-                continue;
-            };
-            if dependency.name.as_str() != declaration.package.name
-                || !declaration.package.source.matches_lock(source)
+            let locked_source = dependency.source_id();
+            if dependency.name().as_str() != declaration.package.name
+                || !(source == locked_source
+                    || (source.is_crates_io() && locked_source.is_crates_io()))
+                || declaration
+                    .version
+                    .as_ref()
+                    .is_some_and(|req| !req.parsed.matches(dependency.version()))
             {
                 continue;
             }
-            let version = dependency.version.to_string();
-            if let Some(requirement) = declaration.version.as_ref() {
-                let parsed = version.parse().map_err(|error| {
-                    Report::new(Failure("invalid locked version"))
-                        .attach(format!("{version}: {error}"))
-                })?;
-                if !requirement.parsed.matches(&parsed) {
-                    continue;
-                }
-            }
-            if git {
-                if let Some(commit) = source.precise() {
-                    values.insert(commit.to_owned());
-                }
-            } else {
-                values.insert(version);
-            }
+            let value = locked_source
+                .precise_git_fragment()
+                .map_or_else(|| dependency.version().to_string(), str::to_owned);
+            values.insert(value);
         }
     }
     if values.is_empty() {
-        Ok("no matching lock entry".to_owned())
+        "no matching lock entry".to_owned()
     } else {
-        Ok(format!(
+        format!(
             "locked {}",
             values.into_iter().collect::<Vec<_>>().join(", ")
-        ))
+        )
     }
-}
-fn owners<'plan, 'workspace>(
-    manifest: &'plan Manifest<'workspace>,
-    declaration: &'plan Declaration,
-    manifests: &'plan [Manifest<'workspace>],
-) -> impl Iterator<Item = &'plan Manifest<'workspace>> {
-    manifests.iter().filter(move |owner| {
-        if declaration.section == Section::Workspace {
-            core::ptr::eq(owner.workspace, manifest.workspace)
-                && owner.inherited.contains_key(&declaration.key)
-        } else {
-            core::ptr::eq(*owner, manifest)
-        }
-    })
 }
 struct Usage<'manifest, 'workspace> {
     manifest: &'manifest Manifest<'workspace>,
     declaration: &'manifest Declaration,
     requirement: &'manifest Requirement,
 }
-pub(super) fn warn_on_mismatch(manifests: &[Manifest<'_>], output: &Output) {
+pub(super) fn warn_on_mismatch<'manifest, 'workspace>(
+    manifests: impl Iterator<Item = &'manifest Manifest<'workspace>>,
+    output: &Output,
+) where
+    'workspace: 'manifest,
+{
     let mut packages: BTreeMap<&str, Vec<Usage<'_, '_>>> = BTreeMap::new();
     for manifest in manifests {
         for declaration in &manifest.declarations {
@@ -167,7 +158,7 @@ pub(super) fn warn_on_mismatch(manifests: &[Manifest<'_>], output: &Output) {
         output::warning(format_args!("inconsistent version requirements for {name}"));
         for usage in usages {
             let declaration = usage.declaration;
-            let path = output.path(&usage.manifest.path);
+            let path = output.path(usage.manifest.path);
             let requirement = &usage.requirement.text;
             if show_source {
                 eprintln!(

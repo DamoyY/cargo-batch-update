@@ -5,7 +5,7 @@ mod index_server;
 mod upgrade_flow;
 use cargo_lock::Lockfile;
 use fixture::{git_dependency, git_index, locked_version, write_fixture};
-use index_server::{checksum, invoke};
+use index_server::{USER_AGENT, checksum, invoke};
 const ROOT: &str = "\
 [workspace]
 members = ['member']
@@ -68,7 +68,7 @@ fn upgrades_multiple_workspaces() -> Result<(), Box<dyn Error>> {
         folder,
         ".cargo/config.toml",
         &format!(
-            "[source.crates-io]\nreplace-with = 'test'\n[source.test]\nregistry = 'sparse+http://{}/'\n[registries.test-git]\nindex = '{index}'\n[unstable]\ngit = false\ngitoxide = false\n[term.progress]\nwhen = 'always'\nwidth = 80\n",
+            "[source.crates-io]\nreplace-with = 'test'\n[source.test]\nregistry = 'sparse+http://{}/'\n[registries.test-git]\nindex = '{index}'\n[http]\nuser-agent = '{USER_AGENT}'\n[unstable]\ngit = false\ngitoxide = false\n[term.progress]\nwhen = 'always'\nwidth = 80\n",
             listener.local_addr()?
         ),
     )?;
@@ -145,7 +145,7 @@ fn assert_output(stdout: &str, stderr: &str, dry_run: bool, verbose: bool, commi
     let action = if dry_run { "Dry run" } else { "Updated" };
     assert!(
         stdout.contains(&format!(
-            "{action} · 3 changes in 2/3 manifests · 9 checked · 6 lookups · 2 lockfiles"
+            "{action} · 3 changes in 2/3 manifests · 9 checked · 9 lookups · 2 lockfiles"
         )),
         "{stdout}"
     );
@@ -162,7 +162,7 @@ fn assert_output(stdout: &str, stderr: &str, dry_run: bool, verbose: bool, commi
     for stage in [
         "Discover 3 inputs",
         "Read     3 manifests",
-        "Resolve  6 lookups",
+        "Resolve  9 lookups",
         "Check    9 declarations",
         "Lock     2 workspaces",
     ] {

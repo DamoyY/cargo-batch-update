@@ -1,20 +1,22 @@
 use super::{Declaration, Manifest, Requirement, Section};
 use crate::{
     Failure, Result,
-    lookup::sources::Package,
+    lookup::Package,
     projects::{self, Member, Workspace},
 };
 use alloc::collections::BTreeMap;
+use cargo::GlobalContext;
 use cargo_platform::Platform;
 use error_stack::ResultExt as _;
 use semver::Version;
 use std::{fs, path::Path};
 use toml_edit::{Document, Item, TableLike};
 const TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-struct Scanner<'workspace> {
+struct Scanner<'workspace, 'context> {
     workspace: &'workspace Workspace,
     folder: &'workspace Path,
     member: Option<&'workspace Member>,
+    context: &'context GlobalContext,
     declarations: Vec<Declaration>,
     inherited: BTreeMap<String, Vec<Section>>,
 }
@@ -22,6 +24,7 @@ pub(crate) fn read<'workspace>(
     path: &'workspace Path,
     member: Option<&'workspace Member>,
     workspace: &'workspace Workspace,
+    context: &GlobalContext,
 ) -> Result<Manifest<'workspace>> {
     let contents = fs::read_to_string(path)
         .change_context(Failure("could not read Cargo.toml"))
@@ -34,6 +37,7 @@ pub(crate) fn read<'workspace>(
         workspace,
         folder,
         member,
+        context,
         declarations: Vec::new(),
         inherited: BTreeMap::new(),
     };
@@ -63,7 +67,9 @@ pub(crate) fn read<'workspace>(
             .min();
         scanner.table(shared, &Section::Workspace, minimum_msrv)?;
     }
-    if let Some(patches) = document.get("patch").and_then(Item::as_table_like) {
+    if path == workspace.root_manifest
+        && let Some(patches) = document.get("patch").and_then(Item::as_table_like)
+    {
         for (source, item) in patches.iter() {
             if let Some(table) = item.as_table_like() {
                 scanner.table(table, &Section::Patch(source.to_owned()), msrv)?;
@@ -71,15 +77,14 @@ pub(crate) fn read<'workspace>(
         }
     }
     Ok(Manifest {
-        path: path.to_owned(),
+        path,
         contents,
         declarations: scanner.declarations,
-        workspace,
         member,
         inherited: scanner.inherited,
     })
 }
-impl Scanner<'_> {
+impl Scanner<'_, '_> {
     fn dependency_tables(
         &mut self,
         owner: &dyn TableLike,
@@ -144,7 +149,7 @@ impl Scanner<'_> {
             item,
             self.folder,
             resolved_path.as_deref(),
-            &self.workspace.config,
+            self.context,
         )?;
         Ok(Declaration {
             package,

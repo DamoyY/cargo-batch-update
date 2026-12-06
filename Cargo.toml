@@ -96,8 +96,6 @@ description = "Batch-update dependencies across Cargo workspaces"
 
 [dependencies]
 cargo = { git = "https://github.com/rust-lang/cargo" }
-cargo-config2 = { git = "https://github.com/taiki-e/cargo-config2" }
-cargo-lock = { git = "https://github.com/rustsec/rustsec" }
 cargo-platform = { git = "https://github.com/rust-lang/cargo" }
 cargo-util-terminal = { git = "https://github.com/rust-lang/cargo" }
 clap = { git = "https://github.com/clap-rs/clap", features = [
@@ -108,9 +106,9 @@ clap = { git = "https://github.com/clap-rs/clap", features = [
 ] }
 console = { git = "https://github.com/console-rs/console" }
 error-stack = { git = "https://github.com/hashintel/hash" }
-gix = { git = "https://github.com/GitoxideLabs/gitoxide", default-features = false, features = [
-    "blocking-http-transport-curl-openssl",
-    "sha1",
+futures = { git = "https://github.com/rust-lang/futures-rs", default-features = false, features = [
+    "executor",
+    "std",
 ] }
 hyper-util = { git = "https://github.com/hyperium/hyper-util", default-features = false, features = [
     "client-legacy-http-connector",
@@ -118,21 +116,17 @@ hyper-util = { git = "https://github.com/hyperium/hyper-util", default-features 
     "client-proxy-system",
 ] }
 indicatif = { git = "https://github.com/console-rs/indicatif" }
-rayon = { git = "https://github.com/rayon-rs/rayon" }
-reqwest = { git = "https://github.com/seanmonstar/reqwest", default-features = false, features = [
-    "blocking",
-    "http2",
-    "native-tls",
-    "system-proxy",
-] }
 semver = { git = "https://github.com/dtolnay/semver" }
 snmalloc-rs = { git = "https://github.com/microsoft/snmalloc", features = [
     "native-cpu",
     "lto",
 ] }
-tame-index = { git = "https://github.com/EmbarkStudios/tame-index", default-features = false }
 tempfile = { git = "https://github.com/Stebalien/tempfile" }
 toml_edit = { git = "https://github.com/toml-rs/toml" }
+
+[dev-dependencies]
+cargo-lock = { git = "https://github.com/rustsec/rustsec" }
+gix = { git = "https://github.com/GitoxideLabs/gitoxide", default-features = false, features = ["sha1"] }
 
 [patch.crates-io]
 console = { git = "https://github.com/console-rs/console" }

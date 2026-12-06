@@ -12,6 +12,7 @@ use std::{
     thread,
 };
 pub(super) const INDEX_CONFIG: &str = r#"{"dl":"{prefix}/{crate}/{version}"}"#;
+pub(super) const USER_AGENT: &str = "batch-upgrade-fixture";
 pub(super) fn checksum() -> String {
     "0".repeat(64)
 }
@@ -60,8 +61,19 @@ fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
     let mut request = String::new();
     reader.read_line(&mut request)?;
     let mut line = String::new();
+    let mut has_configured_agent = false;
     while reader.read_line(&mut line)? != 0 && line != "\r\n" {
+        if let Some((name, value)) = line.split_once(':') {
+            has_configured_agent |=
+                name.eq_ignore_ascii_case("user-agent") && value.trim() == USER_AGENT;
+        }
         line.clear();
+    }
+    if !has_configured_agent {
+        stream.write_all(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        return Ok(request);
     }
     let package = request
         .split_whitespace()

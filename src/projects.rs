@@ -1,8 +1,12 @@
-use crate::{Failure, Result, engine, lookup::versions, manifest::Section, output::Phase};
+use crate::{
+    Failure, Result, engine, files::Snapshot, lookup::versions, manifest::Section, output::Phase,
+};
 use alloc::collections::{BTreeMap, BTreeSet};
-use cargo::workspace::Dependency;
-use cargo_config2::Config;
-use cargo_lock::Lockfile;
+use cargo::{
+    ops,
+    resolver::Resolve,
+    workspace::{Dependency, PackageId},
+};
 use error_stack::{Report, ResultExt as _};
 use semver::Version;
 use std::{
@@ -12,11 +16,12 @@ use std::{
 pub(super) struct Workspace {
     pub root_manifest: PathBuf,
     pub manifests: BTreeMap<PathBuf, Option<Member>>,
-    pub config: Config,
+    pub lockfile: Snapshot,
+    pub resolved: Option<Resolve>,
 }
 pub(super) struct Member {
     pub msrv: Option<Version>,
-    pub locked: Vec<cargo_lock::Dependency>,
+    pub locked: Vec<PackageId>,
     pub dependencies: Vec<Dependency>,
 }
 impl Workspace {
@@ -50,11 +55,25 @@ pub(super) fn discover(dirs: Vec<PathBuf>, list: Option<&Path>) -> Result<Vec<Wo
     let inputs = project_dirs(dirs, list)?;
     let progress = Phase::start("Discover", inputs.len(), "input");
     let mut known_manifests = BTreeSet::new();
+    let mut lockfiles = BTreeMap::<PathBuf, PathBuf>::new();
     let mut workspaces = Vec::new();
     for dir in inputs {
         let path = canonical(&dir.join("Cargo.toml"))?;
         if !known_manifests.contains(&path) {
             let workspace = inspect(&path)?;
+            let destination = workspace.lockfile.destination()?;
+            if let Some(conflict) = lockfiles.get(&destination) {
+                return Err(
+                    Report::new(Failure("workspaces share a Cargo.lock destination"))
+                        .attach(format!("lockfile: {}", destination.display()))
+                        .attach(format!(
+                            "workspaces: {}, {}",
+                            conflict.display(),
+                            workspace.root_manifest.display()
+                        )),
+                );
+            }
+            lockfiles.insert(destination, workspace.root_manifest.clone());
             known_manifests.extend(workspace.manifests.keys().cloned());
             workspaces.push(workspace);
         }
@@ -99,72 +118,47 @@ fn inspect(path: &Path) -> Result<Workspace> {
     .attach_with(|| path.display().to_string())?;
     let root_manifest = canonical(root_path.as_deref().unwrap_or(path))?;
     let root = parent(&root_manifest)?;
-    let config = Config::load_with_cwd(root)
-        .change_context(Failure("could not load Cargo configuration"))
-        .attach_with(|| root.display().to_string())?;
-    let manifests = engine::run(root, |context| {
+    let (manifests, lockfile, resolved) = engine::run(root, |context| {
         let workspace = engine::workspace(path, context)?;
-        workspace_manifests(&workspace, &root_manifest)
+        let lockfile = Snapshot::read(workspace.lock_root().as_path_unlocked().join("Cargo.lock"))?;
+        let resolved = engine::result(
+            ops::load_pkg_lockfile(&workspace),
+            "could not load Cargo resolution",
+        )?;
+        lockfile.verify()?;
+        let manifests = workspace_manifests(&workspace, &root_manifest, resolved.as_ref())?;
+        Ok((manifests, lockfile, resolved))
     })?;
     Ok(Workspace {
         root_manifest,
         manifests,
-        config,
+        lockfile,
+        resolved,
     })
 }
 fn workspace_manifests(
     workspace: &cargo::workspace::Workspace<'_>,
     root_manifest: &Path,
+    resolved: Option<&Resolve>,
 ) -> Result<BTreeMap<PathBuf, Option<Member>>> {
-    let mut locked = load_lockfile(&workspace.lock_root().as_path_unlocked().join("Cargo.lock"))?;
     let mut manifests = BTreeMap::new();
     for package in workspace.members() {
-        let msrv = package
-            .rust_version()
-            .map(|version| versions::rust_version(&version.to_string()))
-            .transpose()?;
-        let owner = locked.iter_mut().find(|entry| {
-            entry.source.is_none()
-                && entry.name.as_str() == package.name().as_str()
-                && &entry.version == package.version()
+        let locked = resolved.map_or_else(Vec::new, |resolve| {
+            let owner = resolve.iter().find(|&id| id == package.package_id());
+            owner
+                .into_iter()
+                .flat_map(|id| resolve.deps(id).map(|(dep, _)| dep))
+                .collect()
         });
         let member = Member {
-            msrv,
-            locked: owner.map_or_default(|entry| core::mem::take(&mut entry.dependencies)),
+            msrv: versions::rust_version(package.summary()),
+            locked,
             dependencies: package.dependencies().to_vec(),
         };
         manifests.insert(canonical(package.manifest_path())?, Some(member));
     }
     manifests.entry(root_manifest.to_owned()).or_insert(None);
     Ok(manifests)
-}
-fn load_lockfile(path: &Path) -> Result<Vec<cargo_lock::Package>> {
-    let present = path
-        .try_exists()
-        .change_context(Failure("could not locate Cargo.lock"))
-        .attach_with(|| path.display().to_string())?;
-    if !present {
-        return Ok(Vec::new());
-    }
-    let lockfile = Lockfile::load(path)
-        .change_context(Failure("could not read Cargo.lock"))
-        .attach_with(|| path.display().to_string())?;
-    Ok(lockfile.packages)
-}
-pub(super) fn local_version(folder: &Path) -> Result<(String, Version)> {
-    let path = canonical(&folder.join("Cargo.toml"))?;
-    engine::run(folder, |context| {
-        let source = engine::result(
-            cargo::workspace::SourceId::for_manifest_path(&path),
-            "could not identify path dependency",
-        )?;
-        let package = engine::result(
-            cargo::ops::read_package(&path, source, context),
-            "could not read path dependency",
-        )?;
-        Ok((package.name().to_string(), package.version().clone()))
-    })
-    .attach_with(|| path.display().to_string())
 }
 pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path)

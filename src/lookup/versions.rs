@@ -1,6 +1,6 @@
-use crate::{Failure, Result, manifest::Requirement};
+use crate::manifest::Requirement;
+use cargo::workspace::Summary;
 use core::cmp::Ordering;
-use error_stack::ResultExt as _;
 use semver::{BuildMetadata, Comparator, Op, Version, VersionReq};
 pub(crate) struct Release {
     pub version: Version,
@@ -59,13 +59,11 @@ pub(crate) fn upgrade(requirement: &Requirement, version: &Version) -> Option<St
         version.major, version.minor, version.patch
     ))
 }
-pub(crate) fn rust_version(raw: &str) -> Result<Version> {
-    let normalized = match raw.split('.').count() {
-        1 => format!("{raw}.0.0"),
-        2 => format!("{raw}.0"),
-        _ => raw.to_owned(),
-    };
-    Version::parse(&normalized)
-        .change_context(Failure("invalid package rust-version"))
-        .attach_with(|| raw.to_owned())
+pub(crate) fn rust_version(summary: &Summary) -> Option<Version> {
+    let partial = summary.rust_version()?.to_partial();
+    Some(Version::new(
+        partial.major,
+        partial.minor.unwrap_or_default(),
+        partial.patch.unwrap_or_default(),
+    ))
 }

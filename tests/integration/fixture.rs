@@ -1,4 +1,5 @@
 use super::index_server::{INDEX_CONFIG, index_entries};
+use cargo::util::IntoUrl as _;
 use cargo_lock::Lockfile;
 use core::error::Error;
 use gix::{
@@ -10,7 +11,6 @@ use gix::{
     },
     refs::transaction::PreviousValue,
 };
-use reqwest::Url;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -29,7 +29,7 @@ pub(super) fn locked_version(lock: &Lockfile, name: &str) -> String {
         .version
         .to_string()
 }
-pub(super) fn git_dependency(folder: &Path) -> Result<(Url, ObjectId), Box<dyn Error>> {
+pub(super) fn git_dependency(folder: &Path) -> Result<(String, ObjectId), Box<dyn Error>> {
     let remote = folder.join("git dependency");
     let repo = gix::init(&remote)?;
     fs::write(repo.git_dir().join("HEAD"), "ref: refs/heads/updates\n")?;
@@ -53,11 +53,9 @@ pub(super) fn git_dependency(folder: &Path) -> Result<(Url, ObjectId), Box<dyn E
         "Release",
         PreviousValue::MustNotExist,
     )?;
-    let url = Url::from_directory_path(remote)
-        .map_err(|()| io::Error::other("invalid Git fixture path"))?;
-    Ok((url, commit))
+    Ok((remote.into_url()?.to_string(), commit))
 }
-pub(super) fn git_index(folder: &Path) -> Result<Url, Box<dyn Error>> {
+pub(super) fn git_index(folder: &Path) -> Result<String, Box<dyn Error>> {
     let path = folder.join("git index");
     let repo = gix::init_bare(&path)?;
     let data = repo.write_blob(index_entries("local-demo")?)?;
@@ -73,7 +71,7 @@ pub(super) fn git_index(folder: &Path) -> Result<Url, Box<dyn Error>> {
         &repo,
         vec![entry("config.json", EntryKind::Blob, config.detach()), node],
     )?;
-    Ok(Url::from_directory_path(path).map_err(|()| io::Error::other("invalid Git index path"))?)
+    Ok(path.into_url()?.to_string())
 }
 fn entry(name: &str, kind: EntryKind, oid: ObjectId) -> Entry {
     Entry {

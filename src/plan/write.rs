@@ -1,9 +1,9 @@
 use super::Edit;
-use crate::{Failure, Result, manifest::Manifest, projects};
+use crate::{Failure, Result, files::verify, manifest::Manifest, projects};
 use error_stack::{Report, ResultExt as _};
 use std::{
     fs,
-    io::{ErrorKind, Write as _},
+    io::Write as _,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -33,28 +33,10 @@ pub(super) fn manifest_edit(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Resu
         contents.replace_range(span.clone(), &format!("{quote}{}{quote}", edit.replacement));
     }
     Ok(FileEdit {
-        path: manifest.path.clone(),
+        path: manifest.path.to_path_buf(),
         previous: Some(manifest.contents.clone()),
         contents,
     })
-}
-pub(super) fn read(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(contents) => Ok(Some(contents)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Report::new(error)
-            .change_context(Failure("could not read project file"))
-            .attach(path.display().to_string())),
-    }
-}
-pub(super) fn verify(path: &Path, expected: Option<&str>) -> Result<()> {
-    if read(path)?.as_deref() != expected {
-        return Err(
-            Report::new(Failure("project file changed while planning the upgrade"))
-                .attach(path.display().to_string()),
-        );
-    }
-    Ok(())
 }
 pub(super) fn apply(edits: &[&FileEdit], completed: &impl Fn()) -> Result<()> {
     let prepared = edits

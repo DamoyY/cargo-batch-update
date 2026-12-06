@@ -54,7 +54,6 @@ fn previews_a_new_lockfile_and_blocks_unresolvable_upgrades() -> Result<(), Box<
     assert!(String::from_utf8_lossy(&update.stdout).contains("helper  1.0.0 → 1.1.0"));
     let upgraded_lockfile = fs::read_to_string(&lock_path)?;
     assert_ne!(old_lockfile, upgraded_lockfile);
-
     let unchanged = batch_command(folder).output()?;
     assert!(unchanged.status.success(), "{unchanged:?}");
     assert!(String::from_utf8_lossy(&unchanged.stdout).contains("No changes"));
@@ -68,6 +67,34 @@ fn previews_a_new_lockfile_and_blocks_unresolvable_upgrades() -> Result<(), Box<
     );
     assert_eq!(fs::read_to_string(folder.join("Cargo.toml"))?, PROJECT);
     assert_eq!(fs::read_to_string(lock_path)?, upgraded_lockfile);
+    fixture.close()?;
+    Ok(())
+}
+#[test]
+fn rejects_workspaces_with_the_same_lockfile_destination() -> Result<(), Box<dyn Error>> {
+    let fixture = tempfile::tempdir()?;
+    let folder = fixture.path();
+    write_fixture(
+        folder,
+        ".cargo/config.toml",
+        "[resolver]\nlockfile-path = 'locks/Cargo.lock'\n",
+    )?;
+    for name in ["first", "second"] {
+        write_fixture(
+            folder,
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\n"),
+        )?;
+        write_fixture(folder, &format!("{name}/src/lib.rs"), "")?;
+    }
+    let output = batch_command(folder).args(["first", "second"]).output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("workspaces share a Cargo.lock destination"),
+        "{stderr}"
+    );
+    assert!(!folder.join("locks").exists());
     fixture.close()?;
     Ok(())
 }

@@ -1,8 +1,8 @@
-use super::{Edit, ManifestEdits, locked::LockEdit, patches, write};
+use super::{Edit, ManifestEdits, WorkspaceEdits, locked::LockEdit, patches};
 use crate::{
     Failure, Result, engine,
     manifest::{Manifest, Section},
-    projects::{self, Workspace},
+    projects,
 };
 use cargo::{
     GlobalContext, ops,
@@ -11,41 +11,36 @@ use cargo::{
 };
 use error_stack::Report;
 use semver::VersionReq;
-pub(super) fn plan(
-    workspace: &Workspace,
-    manifests: &[&Manifest<'_>],
-    edits: &[&ManifestEdits<'_, '_>],
-) -> Result<Option<LockEdit>> {
-    let root = projects::parent(&workspace.root_manifest)?;
-    engine::run(root, |context| {
-        resolve_workspace(workspace, manifests, edits, context)
-    })
+pub(super) fn plan(edits: &WorkspaceEdits<'_, '_>) -> Result<Option<LockEdit>> {
+    let root = projects::parent(&edits.inventory.workspace.root_manifest)?;
+    engine::run(root, |context| resolve_workspace(edits, context))
 }
 fn resolve_workspace(
-    workspace: &Workspace,
-    manifests: &[&Manifest<'_>],
-    edits: &[&ManifestEdits<'_, '_>],
+    edits: &WorkspaceEdits<'_, '_>,
     context: &mut GlobalContext,
 ) -> Result<Option<LockEdit>> {
     engine::configure_proxy(context)?;
-    for manifest in manifests {
-        write::verify(&manifest.path, Some(&manifest.contents))?;
-    }
-    let root_edits = edits
-        .iter()
-        .copied()
-        .find(|edit| edit.manifest.path == workspace.root_manifest);
+    let workspace = edits.inventory.workspace;
+    edits.inventory.verify()?;
+    let root_edits = edits.manifests.get(workspace.root_manifest.as_path());
     if let Some(changes) = root_edits {
         patches::project(context, changes)?;
     }
     let mut native = engine::workspace(&workspace.root_manifest, context)?;
-    project_requirements(&mut native, manifests, edits, root_edits)?;
+    project_requirements(&mut native, edits, root_edits)?;
     let path = native.lock_root().as_path_unlocked().join("Cargo.lock");
-    let previous = write::read(&path)?;
-    let resolved = engine::result(
-        ops::load_pkg_lockfile(&native),
-        "could not load Cargo resolution",
-    )?;
+    if path != workspace.lockfile.path {
+        return Err(Report::new(Failure(
+            "Cargo lockfile path changed while planning the upgrade",
+        ))
+        .attach(format!(
+            "{} → {}",
+            workspace.lockfile.path.display(),
+            path.display()
+        )));
+    }
+    let previous = &workspace.lockfile.contents;
+    let resolved = workspace.resolved.as_ref();
     let mut registry = engine::result(native.package_registry(), "could not load Cargo sources")?;
     let mut next = engine::result(
         ops::resolve_with_previous(
@@ -53,14 +48,13 @@ fn resolve_workspace(
             &native,
             &CliFeatures::new_all(true),
             HasDevUnits::Yes,
-            resolved.as_ref(),
+            resolved,
             Some(&|_| false),
             &[],
             true,
         ),
         "could not resolve upgraded dependencies",
     )?;
-    write::verify(&path, previous.as_deref())?;
     let contents = engine::result(
         ops::resolve_to_string(&native, &next),
         "could not encode Cargo.lock",
@@ -69,6 +63,7 @@ fn resolve_workspace(
         .as_deref()
         .is_some_and(|snapshot| snapshot.lines().eq(contents.lines()))
     {
+        workspace.lockfile.verify()?;
         return Ok(None);
     }
     let version = ResolveVersion::with_rust_version(native.lowest_rust_version());
@@ -79,36 +74,33 @@ fn resolve_workspace(
         ops::resolve_to_string(&native, &next),
         "could not encode Cargo.lock",
     )?;
+    workspace.lockfile.verify()?;
     Ok(Some(LockEdit::new(
         path,
-        previous,
+        previous.clone(),
         updated,
-        resolved.as_ref(),
+        resolved,
         &next,
     )))
 }
 fn project_requirements(
     workspace: &mut CargoWorkspace<'_>,
-    manifests: &[&Manifest<'_>],
-    edits: &[&ManifestEdits<'_, '_>],
+    edits: &WorkspaceEdits<'_, '_>,
     root_edits: Option<&ManifestEdits<'_, '_>>,
 ) -> Result<()> {
     for package in workspace.members_mut() {
         let path = projects::canonical(package.manifest_path())?;
-        let manifest = manifests
-            .iter()
-            .copied()
-            .find(|entry| entry.path == path)
+        let manifest = edits
+            .inventory
+            .manifests
+            .get(path.as_path())
             .ok_or_else(|| {
                 Report::new(Failure(
                     "Cargo workspace members changed while planning the upgrade",
                 ))
                 .attach(path.display().to_string())
             })?;
-        let changes = edits
-            .iter()
-            .copied()
-            .find(|entry| entry.manifest.path == path);
+        let changes = edits.manifests.get(path.as_path());
         let summary = package
             .summary()
             .clone()
