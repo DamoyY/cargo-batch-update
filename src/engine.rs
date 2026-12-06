@@ -1,0 +1,102 @@
+use crate::{Failure, Result};
+use cargo::{CargoResult, GlobalContext, context::cargo_home, workspace::Workspace};
+use cargo_util_terminal::{Shell, Verbosity};
+use error_stack::{Report, ResultExt as _};
+use hyper_util::client::proxy::matcher::Matcher;
+use std::{env, io, path::Path, sync::mpsc};
+struct Diagnostics(mpsc::Sender<Vec<u8>>);
+impl io::Write for Diagnostics {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.send(buf.to_vec()).map_err(io::Error::other)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+pub(super) fn result<T>(result: CargoResult<T>, context: &'static str) -> Result<T> {
+    result.map_err(|error| Report::new(Failure(context)).attach(format!("{error:#}")))
+}
+pub(super) fn run<T>(
+    root: &Path,
+    operation: impl FnOnce(&mut GlobalContext) -> Result<T>,
+) -> Result<T> {
+    let home = result(cargo_home(root), "could not locate Cargo home")?;
+    let (writer, messages) = mpsc::channel();
+    let mut shell = Shell::from_write(Box::new(Diagnostics(writer)));
+    shell.set_verbosity(Verbosity::Quiet);
+    let mut context = GlobalContext::new(shell, root.to_path_buf(), home);
+    let outcome = (|| {
+        result(
+            context.configure(
+                0,
+                true,
+                None,
+                false,
+                false,
+                false,
+                &None,
+                &[],
+                &["term.progress.when = \"never\"".to_owned()],
+            ),
+            "could not load Cargo configuration",
+        )
+        .attach_with(|| root.display().to_string())?;
+        operation(&mut context)
+    })();
+    outcome.map_err(|error| {
+        let bytes = messages.try_iter().flatten().collect::<Vec<_>>();
+        let diagnostics = String::from_utf8_lossy(&bytes);
+        if diagnostics.trim().is_empty() {
+            error
+        } else {
+            error.attach(diagnostics.trim().to_owned())
+        }
+    })
+}
+pub(super) fn configure_proxy(context: &mut GlobalContext) -> Result<()> {
+    let configured: Option<String> = result(
+        context.get(["http", "proxy"]),
+        "could not load Cargo HTTP configuration",
+    )?;
+    if configured.is_some()
+        || [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ]
+        .into_iter()
+        .any(|key| env::var_os(key).is_some())
+    {
+        return Ok(());
+    }
+    let endpoint = "https://index.crates.io/"
+        .parse()
+        .change_context(Failure("invalid default registry URL"))?;
+    if let Some(proxy) = Matcher::from_system().intercept(&endpoint) {
+        let value = toml_edit::Value::from(proxy.uri().to_string());
+        configure(context, &format!("http.proxy={value}"))?;
+    }
+    Ok(())
+}
+pub(super) fn configure(context: &mut GlobalContext, assignment: &str) -> Result<()> {
+    let layer = result(
+        cargo::config::ConfigStore::parse_cli_key_value(assignment),
+        "could not parse Cargo configuration override",
+    )?;
+    let config = result(context.config_mut(), "could not load Cargo configuration")?;
+    result(config.merge(layer), "could not configure Cargo resolution")
+}
+pub(super) fn workspace<'context>(
+    path: &Path,
+    context: &'context GlobalContext,
+) -> Result<Workspace<'context>> {
+    result(
+        Workspace::new(path, context),
+        "could not load Cargo workspace",
+    )
+    .attach_with(|| path.display().to_string())
+}

@@ -3,6 +3,7 @@ use error_stack::Report;
 extern crate alloc;
 use core::fmt;
 use std::{env, path::PathBuf, process::ExitCode};
+mod engine;
 mod lookup;
 mod manifest;
 mod output;
@@ -35,10 +36,13 @@ struct Options {
     list: Option<PathBuf>,
     #[arg(
         long,
-        help = "Check dependencies and print the upgrade plan without writing project files."
+        help = "Preview manifest and lockfile changes without writing project files."
     )]
     dry_run: bool,
-    #[arg(long, help = "Allow upgrades outside the current SemVer requirement.")]
+    #[arg(
+        long,
+        help = "Allow direct dependency upgrades outside the current SemVer requirement."
+    )]
     incompatible: bool,
     #[arg(long, short, help = "Show the result of every dependency check.")]
     verbose: bool,
@@ -70,5 +74,11 @@ fn run(options: Options) -> Result<ExitCode> {
         }
     }
     drop(reading);
-    plan::execute(&manifests, options.dry_run, options.incompatible, &output)
+    plan::execute(
+        &workspaces,
+        &manifests,
+        options.dry_run,
+        options.incompatible,
+        &output,
+    )
 }

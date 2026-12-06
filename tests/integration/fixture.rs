@@ -1,9 +1,6 @@
-use core::{
-    error::Error,
-    fmt::Write as _,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use super::index_server::{INDEX_CONFIG, index_entries};
+use cargo_lock::Lockfile;
+use core::error::Error;
 use gix::{
     ObjectId, Repository,
     actor::SignatureRef,
@@ -15,17 +12,22 @@ use gix::{
 };
 use reqwest::Url;
 use std::{
-    fs,
-    io::{self, BufRead as _, BufReader, Write as _},
-    net::{TcpListener, TcpStream},
-    path::Path,
-    process::{Command, Output},
-    thread,
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
 };
 pub(super) fn write_fixture(folder: &Path, path: &str, text: &str) -> io::Result<()> {
     let output = folder.join(path);
     fs::create_dir_all(output.parent().expect("fixture path has a parent"))?;
     fs::write(output, text)
+}
+pub(super) fn locked_version(lock: &Lockfile, name: &str) -> String {
+    lock.packages
+        .iter()
+        .find(|package| package.name.as_str() == name)
+        .expect("package in Cargo.lock")
+        .version
+        .to_string()
 }
 pub(super) fn git_dependency(folder: &Path) -> Result<(Url, ObjectId), Box<dyn Error>> {
     let remote = folder.join("git dependency");
@@ -66,7 +68,11 @@ pub(super) fn git_index(folder: &Path) -> Result<Url, Box<dyn Error>> {
         })?;
         node = entry(directory, EntryKind::Tree, subtree.detach());
     }
-    commit(&repo, vec![node])?;
+    let config = repo.write_blob(INDEX_CONFIG.replace("{prefix}", "https://example.invalid"))?;
+    commit(
+        &repo,
+        vec![entry("config.json", EntryKind::Blob, config.detach()), node],
+    )?;
     Ok(Url::from_directory_path(path).map_err(|()| io::Error::other("invalid Git index path"))?)
 }
 fn entry(name: &str, kind: EntryKind, oid: ObjectId) -> Entry {
@@ -96,85 +102,15 @@ fn commit(repo: &Repository, entries: Vec<Entry>) -> gix::Result<ObjectId> {
         )?
         .detach())
 }
-pub(super) fn invoke(
-    folder: &Path,
-    listener: &TcpListener,
-    dry_run: bool,
-    verbose: bool,
-) -> io::Result<(Output, Vec<String>)> {
-    let done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let server = scope.spawn(|| serve(listener, &done));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-batch-upgrade"));
-        command
-            .current_dir(folder)
-            .env("NO_PROXY", "127.0.0.1")
-            .env_remove("CLICOLOR_FORCE")
-            .args(["batch-upgrade", "--list", "lists/projects.txt"]);
-        if dry_run {
-            command.arg("--dry-run");
-        }
-        if verbose {
-            command.arg("--verbose");
-        }
-        let output = command.output();
-        done.store(true, Ordering::Release);
-        let mut requests = server.join().expect("sparse fixture server thread")?;
-        requests.sort_unstable();
-        Ok((output?, requests))
-    })
-}
-fn serve(listener: &TcpListener, done: &AtomicBool) -> io::Result<Vec<String>> {
-    let mut requests = Vec::new();
-    while !done.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => requests.push(serve_entry(&stream)?),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(requests)
-}
-fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut reader = BufReader::new(stream);
-    let mut request = String::new();
-    reader.read_line(&mut request)?;
-    let mut line = String::new();
-    while reader.read_line(&mut line)? != 0 && line != "\r\n" {
-        line.clear();
-    }
-    let package = request
-        .split_whitespace()
-        .nth(1)
-        .and_then(|path| path.rsplit('/').next())
-        .ok_or_else(|| io::Error::other("missing crate name in index request"))?;
-    let body = index_entries(package)?;
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    Ok(request)
-}
-fn index_entries(package: &str) -> io::Result<String> {
-    let mut body = String::new();
-    let checksum = "0".repeat(64);
-    for (version, yanked, msrv) in [
-        ("1.1.8", false, "1.85"),
-        ("1.1.9", true, "1.85"),
-        ("1.1.10-beta.1", false, "1.85"),
-        ("1.2.1", false, "1.85"),
-        ("1.9.0", false, "1.88"),
-        ("2.0.0", false, "1.85"),
-    ] {
-        writeln!(
-            body,
-            r#"{{"name":"{package}","vers":"{version}","yanked":{yanked},"rust_version":"{msrv}","cksum":"{checksum}","deps":[],"features":{{}}}}"#
-        ).map_err(io::Error::other)?;
-    }
-    Ok(body)
+pub(super) fn batch_command(folder: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-batch-upgrade"));
+    let missing_cargo =
+        PathBuf::from("nonexistent-cargo").with_extension(std::env::consts::EXE_EXTENSION);
+    command
+        .current_dir(folder)
+        .env("CARGO", folder.join(missing_cargo))
+        .env("CARGO_NET_GIT_FETCH_WITH_CLI", "false")
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("CLICOLOR_FORCE");
+    command
 }

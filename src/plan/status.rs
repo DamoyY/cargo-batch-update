@@ -1,7 +1,7 @@
 use crate::{
     Failure, Result,
     lookup::{self, Observation, sources::Source, versions},
-    manifest::{Declaration, Manifest, Requirement},
+    manifest::{Declaration, Manifest, Requirement, Section},
     output::{self, Output},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -121,12 +121,12 @@ fn owners<'plan, 'workspace>(
     manifests: &'plan [Manifest<'workspace>],
 ) -> impl Iterator<Item = &'plan Manifest<'workspace>> {
     manifests.iter().filter(move |owner| {
-        declaration.shared.as_ref().map_or_else(
-            || core::ptr::eq(*owner, manifest),
-            |key| {
-                core::ptr::eq(owner.workspace, manifest.workspace) && owner.inherited.contains(key)
-            },
-        )
+        if declaration.section == Section::Workspace {
+            core::ptr::eq(owner.workspace, manifest.workspace)
+                && owner.inherited.contains_key(&declaration.key)
+        } else {
+            core::ptr::eq(*owner, manifest)
+        }
     })
 }
 struct Usage<'manifest, 'workspace> {

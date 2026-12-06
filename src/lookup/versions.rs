@@ -59,7 +59,7 @@ pub(crate) fn upgrade(requirement: &Requirement, version: &Version) -> Option<St
         version.major, version.minor, version.patch
     ))
 }
-pub(super) fn rust_version(raw: &str) -> Result<Version> {
+pub(crate) fn rust_version(raw: &str) -> Result<Version> {
     let normalized = match raw.split('.').count() {
         1 => format!("{raw}.0.0"),
         2 => format!("{raw}.0"),

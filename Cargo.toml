@@ -92,12 +92,14 @@ name = "cargo-batch-upgrade"
 version = "0.1.0"
 edition = "2024"
 
-description = "Batch-upgrade dependency requirements across Cargo projects"
+description = "Batch-update dependencies across Cargo workspaces"
 
 [dependencies]
+cargo = { git = "https://github.com/rust-lang/cargo" }
 cargo-config2 = { git = "https://github.com/taiki-e/cargo-config2" }
 cargo-lock = { git = "https://github.com/rustsec/rustsec" }
-cargo_metadata = { git = "https://github.com/oli-obk/cargo_metadata" }
+cargo-platform = { git = "https://github.com/rust-lang/cargo" }
+cargo-util-terminal = { git = "https://github.com/rust-lang/cargo" }
 clap = { git = "https://github.com/clap-rs/clap", features = [
     "derive",
     "deprecated",
@@ -135,3 +137,4 @@ toml_edit = { git = "https://github.com/toml-rs/toml" }
 [patch.crates-io]
 console = { git = "https://github.com/console-rs/console" }
 hyper-util = { git = "https://github.com/hyperium/hyper-util" }
+semver = { git = "https://github.com/dtolnay/semver" }

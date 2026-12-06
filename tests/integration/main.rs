@@ -1,7 +1,11 @@
 use core::error::Error;
 use std::{fs, net::TcpListener};
 mod fixture;
-use fixture::{git_dependency, git_index, invoke, write_fixture};
+mod index_server;
+mod upgrade_flow;
+use cargo_lock::Lockfile;
+use fixture::{git_dependency, git_index, locked_version, write_fixture};
+use index_server::{checksum, invoke};
 const ROOT: &str = "\
 [workspace]
 members = ['member']
@@ -33,23 +37,28 @@ local-demo = { path = '../local', version = '~3.2.0' }\r\n\
 bounded = '>=1, <2'\r\n\
 ";
 const LOCAL: &str = "[package]\nname = 'local-demo'\nversion = '3.2.1'\nedition = '2024'\n";
-const LOCK: &str = "\
-version = 4
-[[package]]
-name = 'leaf'
-version = '0.1.0'
-dependencies = ['bounded', 'floating']
-[[package]]
-name = 'bounded'
-version = '1.1.8'
-source = 'registry+https://github.com/rust-lang/crates.io-index'
-[[package]]
-name = 'floating'
-version = '1.2.1'
-source = 'registry+https://github.com/rust-lang/crates.io-index'
-";
+const LOCK: &str = concat!(
+    "version = 4\n[[package]]\nname = 'leaf'\nversion = '0.1.0'\n",
+    "dependencies = ['bounded', 'floating']\n",
+    "[[package]]\nname = 'bounded'\nversion = '1.1.8'\n",
+    "source = 'registry+https://github.com/rust-lang/crates.io-index'\n",
+    "[[package]]\nname = 'floating'\nversion = '1.2.1'\n",
+    "source = 'registry+https://github.com/rust-lang/crates.io-index'\n",
+);
+fn workspace_lock() -> String {
+    let checksum = checksum();
+    format!(
+        "version = 4\n\
+        [[package]]\nname = 'member'\nversion = '0.1.0'\ndependencies = ['batch-demo']\n\
+        [[package]]\nname = 'batch-demo'\nversion = '1.0.0'\n\
+        source = 'registry+https://github.com/rust-lang/crates.io-index'\n\
+        checksum = '{checksum}'\ndependencies = ['batch-support']\n\
+        [[package]]\nname = 'batch-support'\nversion = '1.0.0'\n\
+        source = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '{checksum}'\n"
+    )
+}
 #[test]
-fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Error>> {
+fn upgrades_multiple_workspaces() -> Result<(), Box<dyn Error>> {
     let fixture = tempfile::tempdir()?;
     let folder = fixture.path();
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -59,7 +68,7 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
         folder,
         ".cargo/config.toml",
         &format!(
-            "[source.crates-io]\nreplace-with = 'test'\n[source.test]\nregistry = 'sparse+http://{}/'\n[registries.test-git]\nindex = '{index}'\n",
+            "[source.crates-io]\nreplace-with = 'test'\n[source.test]\nregistry = 'sparse+http://{}/'\n[registries.test-git]\nindex = '{index}'\n[unstable]\ngit = false\ngitoxide = false\n[term.progress]\nwhen = 'always'\nwidth = 80\n",
             listener.local_addr()?
         ),
     )?;
@@ -80,7 +89,8 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
     );
     write_fixture(folder, leaf_path, &leaf)?;
     write_fixture(folder, "leaf/Cargo.lock", LOCK)?;
-    write_fixture(folder, "work space/Cargo.lock", "version = 4\n")?;
+    let original_workspace_lock = workspace_lock();
+    write_fixture(folder, "work space/Cargo.lock", &original_workspace_lock)?;
     write_fixture(
         folder,
         "lists/projects.txt",
@@ -93,55 +103,40 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
         assert!(output.status.success(), "{stdout}\n{stderr}");
         assert_output(&stdout, &stderr, dry_run, verbose, commit);
         assert!(
-            stderr.contains("inconsistent version requirements for batch-demo"),
+            stderr.contains("inconsistent version requirements for batch-demo")
+                && stderr.contains("workspace.dependencies] shared")
+                && stderr.contains("build-dependencies] batch-demo"),
             "{stderr}"
         );
-        assert!(
-            stderr.contains("workspace.dependencies] shared"),
-            "{stderr}"
-        );
-        assert!(
-            stderr.contains("build-dependencies] batch-demo"),
-            "{stderr}"
-        );
-        assert!(
-            stderr.contains("inconsistent version requirements for local-demo")
-                && stderr.contains("[dependencies] local-demo = \"~3.2.0\"")
-                && stderr.contains("[dev-dependencies] git-index-demo = \"~1.1.0\""),
-            "{stderr}"
-        );
-        assert_eq!(
-            requests,
-            [
-                "GET /ba/tc/batch-demo HTTP/1.1\r\n",
-                "GET /bo/un/bounded HTTP/1.1\r\n",
-                "GET /fl/oa/floating HTTP/1.1\r\n",
-            ]
-        );
-        let expected_root = if dry_run {
-            ROOT.to_owned()
-        } else {
-            ROOT.replace("'1.0.0'", "'1.2.1'")
-        };
-        let expected_leaf = if dry_run {
-            leaf.clone()
-        } else {
-            leaf.replace("~1.1.0", "~1.1.8")
-        };
-        assert_eq!(
-            fs::read_to_string(folder.join(workspace_path))?,
-            expected_root
-        );
-        assert_eq!(fs::read_to_string(folder.join(leaf_path))?, expected_leaf);
+        for request in ["/ba/tc/batch-demo", "/bo/un/bounded", "/fl/oa/floating"] {
+            assert!(
+                requests.iter().any(|entry| entry.contains(request)),
+                "{requests:?}"
+            );
+        }
+        let workspace_manifest = fs::read_to_string(folder.join(workspace_path))?;
+        let leaf_manifest = fs::read_to_string(folder.join(leaf_path))?;
         assert_eq!(
             fs::read_to_string(folder.join("work space/member/Cargo.toml"))?,
             MEMBER
         );
-        assert_eq!(
-            fs::read_to_string(folder.join("work space/Cargo.lock"))?,
-            "version = 4\n"
-        );
-        assert_eq!(fs::read_to_string(folder.join("leaf/Cargo.lock"))?, LOCK);
+        let root_lock_path = folder.join("work space/Cargo.lock");
+        let leaf_lock_path = folder.join("leaf/Cargo.lock");
+        if dry_run {
+            assert_eq!(workspace_manifest, ROOT);
+            assert_eq!(leaf_manifest, leaf);
+            assert_eq!(fs::read_to_string(root_lock_path)?, original_workspace_lock);
+            assert_eq!(fs::read_to_string(leaf_lock_path)?, LOCK);
+        } else {
+            assert_eq!(workspace_manifest, ROOT.replace("'1.0.0'", "'1.2.1'"));
+            assert_eq!(leaf_manifest, leaf.replace("~1.1.0", "~1.1.8"));
+            let workspace_lock = Lockfile::load(root_lock_path)?;
+            assert_eq!(locked_version(&workspace_lock, "batch-demo"), "1.2.1");
+            assert_eq!(locked_version(&workspace_lock, "batch-support"), "1.2.1");
+            let leaf_lock = Lockfile::load(leaf_lock_path)?;
+            assert_eq!(locked_version(&leaf_lock, "floating"), "2.0.0");
+            assert_eq!(locked_version(&leaf_lock, "bounded"), "1.9.0");
+        }
     }
     fixture.close()?;
     Ok(())
@@ -150,7 +145,7 @@ fn assert_output(stdout: &str, stderr: &str, dry_run: bool, verbose: bool, commi
     let action = if dry_run { "Dry run" } else { "Updated" };
     assert!(
         stdout.contains(&format!(
-            "{action} · 3 changes in 2/3 manifests · 9 checked · 6 lookups"
+            "{action} · 3 changes in 2/3 manifests · 9 checked · 6 lookups · 2 lockfiles"
         )),
         "{stdout}"
     );
@@ -158,21 +153,31 @@ fn assert_output(stdout: &str, stderr: &str, dry_run: bool, verbose: bool, commi
         stdout.contains("work space/Cargo.toml\n  shared  1.0.0 → 1.2.1  [workspace.dependencies]"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains(
+            "work space/Cargo.lock\n  batch-demo  1.0.0 → 1.2.1\n  batch-support  1.0.0 → 1.2.1"
+        ),
+        "{stdout}"
+    );
     for stage in [
         "Discover 3 inputs",
         "Read     3 manifests",
         "Resolve  6 lookups",
         "Check    9 declarations",
+        "Lock     2 workspaces",
     ] {
         assert!(stderr.contains(stage), "{stderr}");
     }
-    assert_eq!(
-        stderr.contains("Write    2 manifests"),
-        !dry_run,
-        "{stderr}"
-    );
+    assert_eq!(stderr.contains("Write    4 files"), !dry_run, "{stderr}");
     assert!(!stderr.contains(['\x1b', '\r']), "{stderr}");
     assert!(!stdout.contains('\x1b'), "{stdout}");
+    let cargo_statuses = ["Updating", "Blocking", "Locking", "Downloading"];
+    assert!(
+        !cargo_statuses
+            .iter()
+            .any(|status| stderr.contains(status) || stdout.contains(status)),
+        "{stdout}\n{stderr}"
+    );
     if verbose {
         assert!(
             stdout.contains("[dependencies] floating  ·  requires *, locked 1.2.1, latest eligible 2.0.0")
@@ -186,6 +191,5 @@ fn assert_output(stdout: &str, stderr: &str, dry_run: bool, verbose: bool, commi
         );
     } else {
         assert!(!stdout.contains("latest eligible"), "{stdout}");
-        assert_eq!(stdout.lines().filter(|line| line.contains('→')).count(), 3);
     }
 }

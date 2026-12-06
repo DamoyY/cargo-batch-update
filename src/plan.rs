@@ -2,8 +2,13 @@ use crate::{
     Result, lookup,
     manifest::{Declaration, Manifest, Requirement},
     output::{self, Output, Phase, Summary},
+    projects::Workspace,
 };
+use error_stack::ResultExt as _;
 use std::process::ExitCode;
+mod locked;
+mod patches;
+mod resolve;
 mod status;
 mod write;
 struct ManifestEdits<'manifest, 'workspace> {
@@ -16,6 +21,7 @@ pub(super) struct Edit<'manifest> {
     pub replacement: String,
 }
 pub(super) fn execute(
+    workspaces: &[Workspace],
     manifests: &[Manifest<'_>],
     dry_run: bool,
     incompatible: bool,
@@ -31,48 +37,63 @@ pub(super) fn execute(
         lookups: results.len(),
         ..Summary::default()
     };
-    let plan = check(manifests, &results, incompatible, output, &mut summary);
-    let blocked = summary.failed != 0 && !dry_run;
-    let mut applied = 0;
-    let write_result: Result<()> = if dry_run || blocked {
-        Ok(())
-    } else {
-        let progress = Phase::start("Write", plan.len(), "manifest");
-        plan.iter().try_for_each(|change| {
-            write::apply(change.manifest, &change.edits)?;
-            applied += 1;
-            progress.advance();
-            Ok(())
-        })
-    };
-    let shown = if dry_run { plan.len() } else { applied };
-    for change in plan.into_iter().take(shown) {
+    let edits = check(manifests, &results, incompatible, output, &mut summary);
+    if summary.failed != 0 {
+        summary.print("Blocked");
+        return Ok(ExitCode::FAILURE);
+    }
+    let locking = Phase::start("Lock", workspaces.len(), "workspace");
+    let mut lockfiles = Vec::new();
+    for workspace in workspaces {
+        let members = manifests
+            .iter()
+            .filter(|manifest| core::ptr::eq(manifest.workspace, workspace))
+            .collect::<Vec<_>>();
+        let changes = edits
+            .iter()
+            .filter(|edit| core::ptr::eq(edit.manifest.workspace, workspace))
+            .collect::<Vec<_>>();
+        let lock_edit = resolve::plan(workspace, &members, &changes)
+            .attach_with(|| output.path(&workspace.root_manifest).to_string())?;
+        if let Some(lockfile) = lock_edit {
+            lockfiles.push(lockfile);
+        }
+        locking.advance();
+    }
+    drop(locking);
+    if !dry_run {
+        let manifest_files = edits
+            .iter()
+            .map(|edit| write::manifest_edit(edit.manifest, &edit.edits))
+            .collect::<Result<Vec<_>>>()?;
+        let files = manifest_files
+            .iter()
+            .chain(lockfiles.iter().map(locked::LockEdit::file))
+            .collect::<Vec<_>>();
+        for manifest in manifests {
+            write::verify(&manifest.path, Some(&manifest.contents))?;
+        }
+        let writing = Phase::start("Write", files.len(), "file");
+        write::apply(&files, &|| writing.advance())?;
+    }
+    for change in &edits {
         output.changes(&change.manifest.path, &change.edits);
         summary.changes += change.edits.len();
     }
-    summary.changed_files = shown;
+    for lockfile in &lockfiles {
+        lockfile.print(output);
+    }
+    summary.changed_files = edits.len();
+    summary.changed_lockfiles = lockfiles.len();
     let state = if dry_run {
         "Dry run"
-    } else if blocked {
-        "Blocked"
-    } else if write_result.is_err() {
-        if applied == 0 {
-            "Write failed"
-        } else {
-            "Partial"
-        }
-    } else if applied == 0 {
+    } else if edits.is_empty() && lockfiles.is_empty() {
         "No changes"
     } else {
         "Updated"
     };
     summary.print(state);
-    write_result?;
-    Ok(if summary.failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(ExitCode::SUCCESS)
 }
 fn check<'manifest, 'workspace>(
     manifests: &'manifest [Manifest<'workspace>],
