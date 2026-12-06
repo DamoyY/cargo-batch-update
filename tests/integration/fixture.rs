@@ -100,6 +100,7 @@ pub(super) fn invoke(
     folder: &Path,
     listener: &TcpListener,
     dry_run: bool,
+    verbose: bool,
 ) -> io::Result<(Output, Vec<String>)> {
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -108,9 +109,13 @@ pub(super) fn invoke(
         command
             .current_dir(folder)
             .env("NO_PROXY", "127.0.0.1")
+            .env_remove("CLICOLOR_FORCE")
             .args(["batch-upgrade", "--list", "lists/projects.txt"]);
         if dry_run {
             command.arg("--dry-run");
+        }
+        if verbose {
+            command.arg("--verbose");
         }
         let output = command.output();
         done.store(true, Ordering::Release);

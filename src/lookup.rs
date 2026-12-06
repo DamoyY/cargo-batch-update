@@ -1,17 +1,17 @@
-use crate::{
-    Result,
-    manifest::Manifest,
-    projects,
-    sources::{Index, Package, Source},
-    versions::Release,
-};
+use crate::{Failure, Result, manifest::Manifest, output::Phase, projects};
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::fmt;
+use error_stack::Report;
 use rayon::prelude::{IntoParallelIterator as _, ParallelIterator as _};
 use semver::Version;
 use std::path::Path;
 mod git;
 mod registry;
+pub(super) mod sources;
+pub(super) mod versions;
 pub(super) use git::revision;
+use sources::{Index, Package, Source};
+use versions::Release;
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Target<'plan> {
     Registry(&'plan Index, &'plan str),
@@ -33,18 +33,14 @@ impl<'plan> Results<'plan> {
             self.0.get(&target)
         }
     }
-    pub fn counts(&self) -> (usize, usize, usize) {
-        let mut registries = 0_usize;
-        let mut repositories = 0_usize;
-        let mut paths = 0_usize;
-        for &target in self.0.keys() {
-            match target {
-                Target::Registry(..) => registries += 1,
-                Target::Git(_) => repositories += 1,
-                Target::Path(_) => paths += 1,
-            }
-        }
-        (registries, repositories, paths)
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn failures(&self) -> impl Iterator<Item = (impl fmt::Display, &Report<Failure>)> {
+        self.0.iter().filter_map(|(&target, result)| {
+            let error = result.as_ref().err()?;
+            Some((target, error))
+        })
     }
 }
 impl<'plan> Target<'plan> {
@@ -67,6 +63,15 @@ impl<'plan> Target<'plan> {
         }
     }
 }
+impl fmt::Display for Target<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Registry(index, name) => write!(f, "{name} ({index})"),
+            Self::Git(url) => write!(f, "Git {url}"),
+            Self::Path(path) => path.display().fmt(f),
+        }
+    }
+}
 pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Results<'plan> {
     let mut targets = BTreeSet::new();
     for manifest in manifests {
@@ -77,6 +82,7 @@ pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Results<'plan> {
             }
         }
     }
+    let progress = Phase::start("Resolve", targets.len(), "lookup");
     let mut groups = BTreeMap::<&Index, Vec<&str>>::new();
     let mut repositories = Vec::new();
     let mut paths = Vec::new();
@@ -90,7 +96,7 @@ pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Results<'plan> {
         }
     }
     let registries = groups.into_par_iter().flat_map_iter(|(index, names)| {
-        registry::lookup_group(index, names)
+        registry::lookup_group(index, names, &progress)
             .into_iter()
             .map(move |(name, releases)| {
                 (
@@ -99,13 +105,17 @@ pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Results<'plan> {
                 )
             })
     });
-    let git = repositories
-        .into_par_iter()
-        .map(|url| (Target::Git(url), git::heads(url).map(Observation::Git)));
+    let git = repositories.into_par_iter().map(|url| {
+        let heads = git::heads(url).map(Observation::Git);
+        (Target::Git(url), progress.completed(heads))
+    });
     let local = paths.into_par_iter().map(|path| {
         (
             Target::Path(path),
-            projects::local_version(path).map(|(name, version)| Observation::Path(name, version)),
+            progress.completed(
+                projects::local_version(path)
+                    .map(|(name, version)| Observation::Path(name, version)),
+            ),
         )
     });
     Results(registries.chain(git).chain(local).collect())

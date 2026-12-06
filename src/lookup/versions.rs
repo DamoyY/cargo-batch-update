@@ -2,11 +2,11 @@ use crate::{Failure, Result, manifest::Requirement};
 use core::cmp::Ordering;
 use error_stack::ResultExt as _;
 use semver::{BuildMetadata, Comparator, Op, Version, VersionReq};
-pub(super) struct Release {
+pub(crate) struct Release {
     pub version: Version,
     pub msrv: Option<Version>,
 }
-pub(super) const fn comparator(requirement: &VersionReq) -> Option<&Comparator> {
+const fn comparator(requirement: &VersionReq) -> Option<&Comparator> {
     let comparators = requirement.comparators.as_slice();
     if comparators.len() != 1 {
         return None;
@@ -20,7 +20,7 @@ pub(super) const fn comparator(requirement: &VersionReq) -> Option<&Comparator> 
         None
     }
 }
-pub(super) fn newest<'releases>(
+pub(crate) fn newest<'releases>(
     requirement: &VersionReq,
     releases: &'releases [Release],
     msrv: Option<&Version>,
@@ -33,7 +33,7 @@ pub(super) fn newest<'releases>(
                 .is_none_or(|(required, package)| package <= required)
     })
 }
-pub(super) fn upgrade(requirement: &Requirement, version: &Version) -> Option<String> {
+pub(crate) fn upgrade(requirement: &Requirement, version: &Version) -> Option<String> {
     let current = comparator(&requirement.parsed)?;
     let lower_bound = Version {
         major: current.major,

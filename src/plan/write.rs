@@ -1,8 +1,31 @@
-use crate::{Failure, Result, projects};
+use super::Edit;
+use crate::{Failure, Result, manifest::Manifest, projects};
 use error_stack::{Report, ResultExt as _};
 use std::{fs, io::Write as _, path::Path};
 use tempfile::NamedTempFile;
-pub(super) fn replace(path: &Path, previous: &str, contents: &str) -> Result<()> {
+pub(super) fn apply(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Result<()> {
+    let mut contents = manifest.contents.clone();
+    let mut reverse_order: Vec<_> = edits.iter().collect();
+    reverse_order.sort_unstable_by_key(|edit| core::cmp::Reverse(edit.requirement.span.start));
+    for edit in reverse_order {
+        let span = &edit.requirement.span;
+        let original = manifest.contents.get(span.clone()).ok_or_else(|| {
+            Report::new(Failure("invalid TOML value span")).attach(format!(
+                "{} {}",
+                manifest.path.display(),
+                edit.declaration
+            ))
+        })?;
+        let quote = if original.starts_with('\'') {
+            '\''
+        } else {
+            '"'
+        };
+        contents.replace_range(span.clone(), &format!("{quote}{}{quote}", edit.replacement));
+    }
+    replace(&manifest.path, &manifest.contents, &contents)
+}
+fn replace(path: &Path, previous: &str, contents: &str) -> Result<()> {
     replace_inner(path, previous, contents).attach_with(|| path.display().to_string())
 }
 fn replace_inner(path: &Path, previous: &str, contents: &str) -> Result<()> {

@@ -1,9 +1,9 @@
-use super::git;
-use crate::{
-    Failure, Result,
+use super::{
+    git,
     sources::Index,
     versions::{self, Release},
 };
+use crate::{Failure, Result, output::Phase};
 use alloc::collections::BTreeMap;
 use error_stack::{Report, ResultExt as _};
 use rayon::prelude::{IntoParallelIterator as _, ParallelIterator as _};
@@ -26,28 +26,41 @@ impl Index {
     }
 }
 type Checked<'names> = Vec<(&'names str, Result<Vec<Release>>)>;
-pub(super) fn lookup_group<'names>(index: &Index, names: Vec<&'names str>) -> Checked<'names> {
+pub(super) fn lookup_group<'names>(
+    index: &Index,
+    names: Vec<&'names str>,
+    progress: &Phase,
+) -> Checked<'names> {
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "Lookups borrow the configured index location"
     )]
     let checks = match index {
-        Index::Sparse(url) => sparse_entries(url, &names),
-        Index::Git(url) => git_entries(url, &names),
+        Index::Sparse(url) => sparse_entries(url, &names, progress),
+        Index::Git(url) => git_entries(url, &names, progress),
         Index::Local(path) => Ok(names
             .iter()
-            .map(|&name| (name, local_entry(path, name)))
+            .map(|&name| (name, progress.completed(local_entry(path, name))))
             .collect()),
-        Index::Directory(path) => directory_entries(path, &names),
+        Index::Directory(path) => directory_entries(path, &names, progress),
     };
     checks.unwrap_or_else(|error| {
         let cause = format!("{error:?}");
-        names.into_iter().map(|name| {
-            (name, Err(Report::new(Failure("could not load registry index")).attach(cause.clone())))
-        }).collect()
+        names
+            .into_iter()
+            .map(|name| {
+                let report =
+                    Report::new(Failure("could not load registry index")).attach(cause.clone());
+                (name, progress.completed(Err(report)))
+            })
+            .collect()
     })
 }
-fn sparse_entries<'names>(url: &Url, names: &[&'names str]) -> Result<Checked<'names>> {
+fn sparse_entries<'names>(
+    url: &Url,
+    names: &[&'names str],
+    progress: &Phase,
+) -> Result<Checked<'names>> {
     let client = Client::builder()
         .user_agent(concat!(
             env!("CARGO_PKG_NAME"),
@@ -58,7 +71,7 @@ fn sparse_entries<'names>(url: &Url, names: &[&'names str]) -> Result<Checked<'n
         .change_context(Failure("could not start sparse index HTTP client"))?;
     Ok(names
         .into_par_iter()
-        .map(|&name| (name, sparse_entry(&client, url, name)))
+        .map(|&name| (name, progress.completed(sparse_entry(&client, url, name))))
         .collect())
 }
 fn sparse_entry(client: &Client, base: &Url, name: &str) -> Result<Vec<Release>> {
@@ -76,7 +89,11 @@ fn sparse_entry(client: &Client, base: &Url, name: &str) -> Result<Vec<Release>>
         .change_context(Failure("could not read sparse index response"))?;
     releases(&data)
 }
-fn git_entries<'names>(url: &Url, names: &[&'names str]) -> Result<Checked<'names>> {
+fn git_entries<'names>(
+    url: &Url,
+    names: &[&'names str],
+    progress: &Phase,
+) -> Result<Checked<'names>> {
     let checkout = git::open_index(url)?;
     let repo = checkout.repository();
     let failure = || Failure("could not read Git registry index");
@@ -93,7 +110,7 @@ fn git_entries<'names>(url: &Url, names: &[&'names str]) -> Result<Checked<'name
                 let blob = repo.find_blob(entry.id()).change_context_lazy(failure)?;
                 releases(&blob.data)
             };
-            (name, lookup())
+            (name, progress.completed(lookup()))
         })
         .collect())
 }
@@ -104,7 +121,11 @@ fn local_entry(index: &Path, name: &str) -> Result<Vec<Release>> {
         .attach_with(|| path.display().to_string())?;
     releases(&data)
 }
-fn directory_entries<'names>(path: &Path, names: &[&'names str]) -> Result<Checked<'names>> {
+fn directory_entries<'names>(
+    path: &Path,
+    names: &[&'names str],
+    progress: &Phase,
+) -> Result<Checked<'names>> {
     let mut crates = BTreeMap::<String, Vec<Release>>::new();
     let failure = || Failure("could not read vendored packages");
     for child in fs::read_dir(path).change_context_lazy(failure)? {
@@ -123,7 +144,7 @@ fn directory_entries<'names>(path: &Path, names: &[&'names str]) -> Result<Check
         .map(|&name| {
             let mut entries = crates.remove(name).unwrap_or_default();
             sort_releases(&mut entries);
-            (name, Ok(entries))
+            (name, progress.completed(Ok(entries)))
         })
         .collect())
 }

@@ -86,11 +86,12 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
         "lists/projects.txt",
         "\u{feff}../work space/member\r\n\r\n../leaf\r\n../work space\r\n",
     )?;
-    for dry_run in [true, false] {
-        let (output, requests) = invoke(folder, &listener, dry_run)?;
-        let stdout = String::from_utf8(output.stdout)?;
+    for (dry_run, verbose) in [(true, false), (true, true), (false, false)] {
+        let (output, requests) = invoke(folder, &listener, dry_run, verbose)?;
+        let stdout = String::from_utf8(output.stdout)?.replace('\\', "/");
         let stderr = String::from_utf8(output.stderr)?;
         assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert_output(&stdout, &stderr, dry_run, verbose, commit);
         assert!(
             stderr.contains("inconsistent version requirements for batch-demo"),
             "{stderr}"
@@ -108,27 +109,6 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
                 && stderr.contains("[dependencies] local-demo = \"~3.2.0\"")
                 && stderr.contains("[dev-dependencies] git-index-demo = \"~1.1.0\""),
             "{stderr}"
-        );
-        assert!(
-            stdout.contains("3 declarations in 2 of 3 manifests (4 unique registry queries)"),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains("(floating): requires *, locked 1.2.1, latest eligible 2.0.0"),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains("(bounded): requires >=1, <2, locked 1.1.8, latest eligible 1.9.0"),
-            "{stdout}"
-        );
-        assert!(
-            stdout.contains("(local-demo): local version 3.2.1"),
-            "{stdout}"
-        );
-        assert_eq!(
-            stdout.matches(&format!("Git reference {commit}")).count(),
-            3,
-            "{stdout}"
         );
         assert_eq!(
             requests,
@@ -165,4 +145,47 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
     }
     fixture.close()?;
     Ok(())
+}
+fn assert_output(stdout: &str, stderr: &str, dry_run: bool, verbose: bool, commit: gix::ObjectId) {
+    let action = if dry_run { "Dry run" } else { "Updated" };
+    assert!(
+        stdout.contains(&format!(
+            "{action} · 3 changes in 2/3 manifests · 9 checked · 6 lookups"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("work space/Cargo.toml\n  shared  1.0.0 → 1.2.1  [workspace.dependencies]"),
+        "{stdout}"
+    );
+    for stage in [
+        "Discover 3 inputs",
+        "Read     3 manifests",
+        "Resolve  6 lookups",
+        "Check    9 declarations",
+    ] {
+        assert!(stderr.contains(stage), "{stderr}");
+    }
+    assert_eq!(
+        stderr.contains("Write    2 manifests"),
+        !dry_run,
+        "{stderr}"
+    );
+    assert!(!stderr.contains(['\x1b', '\r']), "{stderr}");
+    assert!(!stdout.contains('\x1b'), "{stdout}");
+    if verbose {
+        assert!(
+            stdout.contains("[dependencies] floating  ·  requires *, locked 1.2.1, latest eligible 2.0.0")
+                && stdout.contains("[dev-dependencies] bounded  ·  requires >=1, <2, locked 1.1.8, latest eligible 1.9.0")
+                && stdout.contains("[dependencies] local-demo  ·  local version 3.2.1"),
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.matches(&format!("Git reference {commit}")).count(),
+            3
+        );
+    } else {
+        assert!(!stdout.contains("latest eligible"), "{stdout}");
+        assert_eq!(stdout.lines().filter(|line| line.contains('→')).count(), 3);
+    }
 }

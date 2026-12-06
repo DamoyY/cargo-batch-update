@@ -1,172 +1,160 @@
 use crate::{
-    Failure, Result, lookup,
+    Result, lookup,
     manifest::{Declaration, Manifest, Requirement},
+    output::{self, Output, Phase, Summary},
 };
-use alloc::collections::BTreeMap;
-use error_stack::Report;
+use std::process::ExitCode;
 mod status;
 mod write;
-struct Usage<'manifest, 'workspace> {
+struct ManifestEdits<'manifest, 'workspace> {
     manifest: &'manifest Manifest<'workspace>,
-    declaration: &'manifest Declaration,
-    requirement: &'manifest Requirement,
+    edits: Vec<Edit<'manifest>>,
 }
-struct Edit<'manifest> {
-    declaration: &'manifest Declaration,
-    requirement: &'manifest Requirement,
-    replacement: String,
+pub(super) struct Edit<'manifest> {
+    pub declaration: &'manifest Declaration,
+    pub requirement: &'manifest Requirement,
+    pub replacement: String,
 }
-pub(super) fn execute(manifests: &[Manifest<'_>], dry_run: bool, incompatible: bool) -> Result<()> {
-    warn_on_mismatch(manifests);
+pub(super) fn execute(
+    manifests: &[Manifest<'_>],
+    dry_run: bool,
+    incompatible: bool,
+    output: &Output,
+) -> Result<ExitCode> {
+    status::warn_on_mismatch(manifests, output);
     let results = lookup::fetch(manifests);
-    let (registries, repositories, paths) = results.counts();
-    let mut checked = 0_usize;
-    let mut skipped = 0_usize;
-    let mut failed = 0_usize;
+    for (target, error) in results.failures() {
+        output::failure(Some(format_args!("{target}")), error);
+    }
+    let mut summary = Summary {
+        manifests: manifests.len(),
+        lookups: results.len(),
+        ..Summary::default()
+    };
+    let plan = check(manifests, &results, incompatible, output, &mut summary);
+    let blocked = summary.failed != 0 && !dry_run;
+    let mut applied = 0;
+    let write_result: Result<()> = if dry_run || blocked {
+        Ok(())
+    } else {
+        let progress = Phase::start("Write", plan.len(), "manifest");
+        plan.iter().try_for_each(|change| {
+            write::apply(change.manifest, &change.edits)?;
+            applied += 1;
+            progress.advance();
+            Ok(())
+        })
+    };
+    let shown = if dry_run { plan.len() } else { applied };
+    for change in plan.into_iter().take(shown) {
+        output.changes(&change.manifest.path, &change.edits);
+        summary.changes += change.edits.len();
+    }
+    summary.changed_files = shown;
+    let state = if dry_run {
+        "Dry run"
+    } else if blocked {
+        "Blocked"
+    } else if write_result.is_err() {
+        if applied == 0 {
+            "Write failed"
+        } else {
+            "Partial"
+        }
+    } else if applied == 0 {
+        "No changes"
+    } else {
+        "Updated"
+    };
+    summary.print(state);
+    write_result?;
+    Ok(if summary.failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+fn check<'manifest, 'workspace>(
+    manifests: &'manifest [Manifest<'workspace>],
+    results: &lookup::Results<'manifest>,
+    incompatible: bool,
+    output: &Output,
+    summary: &mut Summary,
+) -> Vec<ManifestEdits<'manifest, 'workspace>> {
+    let total = manifests.iter().map(|file| file.declarations.len()).sum();
+    let progress = Phase::start("Check", total, "declaration");
     let mut plan = Vec::new();
     for manifest in manifests {
         let mut edits = Vec::new();
+        let mut notes = Vec::new();
+        let mut errors = Vec::new();
         for declaration in &manifest.declarations {
-            let Some(snapshot) = results.get(&declaration.package, manifest.offline()) else {
-                println!(
-                    "Skipped {} {} (Cargo offline mode)",
-                    manifest.path.display(),
-                    declaration.label
-                );
-                skipped += 1;
-                continue;
-            };
             #[expect(
                 clippy::pattern_type_mismatch,
                 reason = "Multiple declarations can share the same lookup result"
             )]
-            let result = match snapshot {
-                Ok(observation) => {
-                    status::inspect(manifest, declaration, manifests, observation, incompatible)
-                }
-                Err(error) => Err(Report::new(Failure("dependency source lookup failed"))
-                    .attach(format!("{}: {error:?}", declaration.package.source))),
-            };
-            match result {
-                Ok(candidate) => {
-                    checked += 1;
-                    if let Some((replacement, requirement)) =
-                        candidate.zip(declaration.version.as_ref())
-                    {
-                        edits.push(Edit {
-                            declaration,
-                            requirement,
-                            replacement,
-                        });
-                    }
-                }
-                Err(error) => {
-                    eprintln!(
-                        "error: {} {}: {error:?}",
-                        manifest.path.display(),
-                        declaration.label
-                    );
-                    failed += 1;
-                }
-            }
-        }
-        if !edits.is_empty() {
-            plan.push((manifest, edits));
-        }
-    }
-    println!(
-        "Checked {checked} declarations across {} manifests ({registries} registry queries, {repositories} Git repositories, {paths} local paths, {skipped} offline, {failed} failed).",
-        manifests.len()
-    );
-    if failed != 0 && !dry_run {
-        return Err(Report::new(Failure(
-            "some dependency checks failed; upgrade plan not applied",
-        )));
-    }
-    let action = if dry_run { "Would update" } else { "Updated" };
-    let mut updated = 0_usize;
-    let changed = plan.len();
-    for (manifest, edits) in plan {
-        if !dry_run {
-            apply(manifest, &edits)?;
-        }
-        updated += edits.len();
-        for edit in edits {
-            println!(
-                "{action} {} {}: {} -> {}",
-                manifest.path.display(),
-                edit.declaration.label,
-                edit.requirement.text,
-                edit.replacement
-            );
-        }
-    }
-    println!(
-        "{action} {updated} declarations in {changed} of {} manifests ({registries} unique registry queries).",
-        manifests.len(),
-    );
-    if failed != 0 {
-        return Err(Report::new(Failure("some dependency checks failed")));
-    }
-    Ok(())
-}
-fn warn_on_mismatch(manifests: &[Manifest<'_>]) {
-    let mut packages: BTreeMap<&str, Vec<Usage<'_, '_>>> = BTreeMap::new();
-    for manifest in manifests {
-        for declaration in &manifest.declarations {
-            if let Some(requirement) = declaration.version.as_ref() {
-                packages
-                    .entry(declaration.package.name.as_str())
-                    .or_default()
-                    .push(Usage {
+            match results.get(&declaration.package, manifest.offline()) {
+                Some(Ok(observation)) => {
+                    match status::inspect(
                         manifest,
                         declaration,
-                        requirement,
-                    });
+                        manifests,
+                        observation,
+                        incompatible,
+                    ) {
+                        Ok((note, candidate)) => {
+                            summary.checked += 1;
+                            if output.verbose() {
+                                notes.push((declaration, note));
+                            }
+                            if let Some((replacement, requirement)) =
+                                candidate.zip(declaration.version.as_ref())
+                            {
+                                edits.push(Edit {
+                                    declaration,
+                                    requirement,
+                                    replacement,
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            summary.failed += 1;
+                            errors.push((declaration, error));
+                        }
+                    }
+                }
+                Some(Err(_)) => {
+                    summary.failed += 1;
+                    if output.verbose() {
+                        notes.push((declaration, "lookup failed".to_owned()));
+                    }
+                }
+                None => {
+                    summary.skipped += 1;
+                    if output.verbose() {
+                        notes.push((declaration, "offline".to_owned()));
+                    }
+                }
             }
+            progress.advance();
+        }
+        if !notes.is_empty() || !errors.is_empty() {
+            progress.suspend(|| {
+                output.details(&manifest.path, &notes);
+                for (declaration, error) in errors {
+                    output::failure(
+                        Some(format_args!(
+                            "{}  {declaration}",
+                            output.path(&manifest.path)
+                        )),
+                        &error,
+                    );
+                }
+            });
+        }
+        if !edits.is_empty() {
+            plan.push(ManifestEdits { manifest, edits });
         }
     }
-    for (name, usages) in packages {
-        let Some((first, rest)) = usages.split_first() else {
-            continue;
-        };
-        if !rest
-            .iter()
-            .any(|usage| usage.requirement.parsed != first.requirement.parsed)
-        {
-            continue;
-        }
-        eprintln!("warning: inconsistent version requirements for {name}");
-        for usage in usages {
-            eprintln!(
-                "  {} {} = {:?} ({})",
-                usage.manifest.path.display(),
-                usage.declaration.label,
-                usage.requirement.text,
-                usage.declaration.package.source
-            );
-        }
-    }
-}
-fn apply(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Result<()> {
-    let mut contents = manifest.contents.clone();
-    let mut reverse_order: Vec<_> = edits.iter().collect();
-    reverse_order.sort_unstable_by_key(|edit| core::cmp::Reverse(edit.requirement.span.start));
-    for edit in reverse_order {
-        let span = &edit.requirement.span;
-        let original = manifest.contents.get(span.clone()).ok_or_else(|| {
-            Report::new(Failure("invalid TOML value span")).attach(format!(
-                "{} {}",
-                manifest.path.display(),
-                edit.declaration.label
-            ))
-        })?;
-        let quote = if original.starts_with('\'') {
-            '\''
-        } else {
-            '"'
-        };
-        contents.replace_range(span.clone(), &format!("{quote}{}{quote}", edit.replacement));
-    }
-    write::replace(&manifest.path, &manifest.contents, &contents)
+    plan
 }

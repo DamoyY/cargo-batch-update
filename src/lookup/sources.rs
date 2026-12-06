@@ -11,18 +11,18 @@ const CRATES_IO: &str = "crates-io";
 const CRATES_IO_SPARSE: &str = "sparse+https://index.crates.io/";
 const CRATES_IO_GIT: &str = "https://github.com/rust-lang/crates.io-index";
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Package {
+pub(crate) struct Package {
     pub name: String,
     pub source: Source,
 }
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Registry { id: SourceId, index: Index },
     Git(SourceId),
     Path(PathBuf),
 }
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum Index {
+pub(crate) enum Index {
     Sparse(Url),
     Git(Url),
     Local(PathBuf),

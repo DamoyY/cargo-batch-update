@@ -1,10 +1,10 @@
 use crate::{
     Failure, Result,
-    lookup::{self, Observation},
-    manifest::{Declaration, Manifest},
-    versions,
+    lookup::{self, Observation, sources::Source, versions},
+    manifest::{Declaration, Manifest, Requirement},
+    output::{self, Output},
 };
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use error_stack::Report;
 pub(super) fn inspect(
     manifest: &Manifest<'_>,
@@ -12,7 +12,7 @@ pub(super) fn inspect(
     manifests: &[Manifest<'_>],
     snapshot: &Observation,
     incompatible: bool,
-) -> Result<Option<String>> {
+) -> Result<(String, Option<String>)> {
     #[expect(
         clippy::pattern_type_mismatch,
         reason = "Inspection borrows lookup results shared across manifests"
@@ -39,7 +39,7 @@ pub(super) fn inspect(
             )
         }
         Observation::Git(heads) => {
-            let crate::sources::Source::Git(ref_id) = &declaration.package.source else {
+            let Source::Git(ref_id) = &declaration.package.source else {
                 return Err(Report::new(Failure("Git dependency has no source ID")));
             };
             let current = lookup::revision(ref_id, heads)?;
@@ -65,13 +65,7 @@ pub(super) fn inspect(
             (format!("local version {version}"), None)
         }
     };
-    println!(
-        "Checked {} {} ({}): {status}",
-        manifest.path.display(),
-        declaration.label,
-        declaration.package.name
-    );
-    Ok(replacement)
+    Ok((status, replacement))
 }
 fn locks(
     manifest: &Manifest<'_>,
@@ -134,4 +128,55 @@ fn owners<'plan, 'workspace>(
             },
         )
     })
+}
+struct Usage<'manifest, 'workspace> {
+    manifest: &'manifest Manifest<'workspace>,
+    declaration: &'manifest Declaration,
+    requirement: &'manifest Requirement,
+}
+pub(super) fn warn_on_mismatch(manifests: &[Manifest<'_>], output: &Output) {
+    let mut packages: BTreeMap<&str, Vec<Usage<'_, '_>>> = BTreeMap::new();
+    for manifest in manifests {
+        for declaration in &manifest.declarations {
+            if let Some(requirement) = declaration.version.as_ref() {
+                packages
+                    .entry(declaration.package.name.as_str())
+                    .or_default()
+                    .push(Usage {
+                        manifest,
+                        declaration,
+                        requirement,
+                    });
+            }
+        }
+    }
+    for (name, usages) in packages {
+        let Some((first, rest)) = usages.split_first() else {
+            continue;
+        };
+        if !rest
+            .iter()
+            .any(|usage| usage.requirement.parsed != first.requirement.parsed)
+        {
+            continue;
+        }
+        let show_source = output.verbose()
+            || rest
+                .iter()
+                .any(|usage| usage.declaration.package.source != first.declaration.package.source);
+        output::warning(format_args!("inconsistent version requirements for {name}"));
+        for usage in usages {
+            let declaration = usage.declaration;
+            let path = output.path(&usage.manifest.path);
+            let requirement = &usage.requirement.text;
+            if show_source {
+                eprintln!(
+                    "  {path}  {declaration} = {requirement:?} ({})",
+                    declaration.package.source
+                );
+            } else {
+                eprintln!("  {path}  {declaration} = {requirement:?}");
+            }
+        }
+    }
 }

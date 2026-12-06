@@ -5,10 +5,9 @@ use core::fmt;
 use std::{env, path::PathBuf, process::ExitCode};
 mod lookup;
 mod manifest;
+mod output;
 mod plan;
 mod projects;
-mod sources;
-mod versions;
 #[global_allocator]
 static ALLOCATOR: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 type Result<T> = core::result::Result<T, Report<Failure>>;
@@ -41,24 +40,35 @@ struct Options {
     dry_run: bool,
     #[arg(long, help = "Allow upgrades outside the current SemVer requirement.")]
     incompatible: bool,
+    #[arg(long, short, help = "Show the result of every dependency check.")]
+    verbose: bool,
 }
 fn main() -> ExitCode {
     let arguments = env::args_os()
         .enumerate()
         .filter_map(|(position, arg)| (position != 1 || arg != "batch-upgrade").then_some(arg));
     match run(Options::parse_from(arguments)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit) => exit,
         Err(error) => {
-            eprintln!("error: {error:?}");
+            output::failure(None, &error);
             ExitCode::FAILURE
         }
     }
 }
-fn run(options: Options) -> Result<()> {
+fn run(options: Options) -> Result<ExitCode> {
+    let output = output::Output::new(options.verbose)?;
     let workspaces = projects::discover(options.projects, options.list.as_deref())?;
-    let mut manifests = Vec::new();
+    let count = workspaces
+        .iter()
+        .map(|workspace| workspace.manifests.len())
+        .sum();
+    let reading = output::Phase::start("Read", count, "manifest");
+    let mut manifests = Vec::with_capacity(count);
     for workspace in &workspaces {
-        manifests.extend(manifest::read(workspace)?);
+        for (path, member) in &workspace.manifests {
+            manifests.push(reading.completed(manifest::read(path, member.as_ref(), workspace)?));
+        }
     }
-    plan::execute(&manifests, options.dry_run, options.incompatible)
+    drop(reading);
+    plan::execute(&manifests, options.dry_run, options.incompatible, &output)
 }

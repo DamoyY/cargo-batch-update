@@ -1,4 +1,4 @@
-use crate::{Failure, Result};
+use crate::{Failure, Result, output::Phase};
 use alloc::collections::{BTreeMap, BTreeSet};
 use cargo_config2::Config;
 use cargo_lock::Lockfile;
@@ -59,16 +59,18 @@ impl Member {
     }
 }
 pub(super) fn discover(dirs: Vec<PathBuf>, list: Option<&Path>) -> Result<Vec<Workspace>> {
+    let inputs = project_dirs(dirs, list)?;
+    let progress = Phase::start("Discover", inputs.len(), "input");
     let mut known_manifests = BTreeSet::new();
     let mut workspaces = Vec::new();
-    for dir in project_dirs(dirs, list)? {
+    for dir in inputs {
         let path = canonical(&dir.join("Cargo.toml"))?;
-        if known_manifests.contains(&path) {
-            continue;
+        if !known_manifests.contains(&path) {
+            let workspace = inspect(&path)?;
+            known_manifests.extend(workspace.manifests.keys().cloned());
+            workspaces.push(workspace);
         }
-        let workspace = inspect(&path)?;
-        known_manifests.extend(workspace.manifests.keys().cloned());
-        workspaces.push(workspace);
+        progress.advance();
     }
     Ok(workspaces)
 }

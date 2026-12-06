@@ -1,10 +1,10 @@
 use crate::{
     Failure, Result,
+    lookup::sources::Package,
     projects::{self, Member, Workspace},
-    sources::Package,
 };
 use alloc::collections::BTreeSet;
-use core::ops::Range;
+use core::{fmt, ops::Range};
 use error_stack::{Report, ResultExt as _};
 use semver::{Version, VersionReq};
 use std::{
@@ -28,10 +28,16 @@ impl Manifest<'_> {
 }
 pub(super) struct Declaration {
     pub package: Package,
-    pub label: String,
+    pub key: String,
+    pub section: String,
     pub version: Option<Requirement>,
     pub msrv: Option<Version>,
     pub shared: Option<String>,
+}
+impl fmt::Display for Declaration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.section, self.key)
+    }
 }
 pub(super) struct Requirement {
     pub text: String,
@@ -45,14 +51,7 @@ struct Scanner<'workspace> {
     declarations: Vec<Declaration>,
     inherited: BTreeSet<String>,
 }
-pub(super) fn read(workspace: &Workspace) -> Result<Vec<Manifest<'_>>> {
-    workspace
-        .manifests
-        .iter()
-        .map(|(path, member)| read_manifest(path, member.as_ref(), workspace))
-        .collect()
-}
-fn read_manifest<'workspace>(
+pub(super) fn read<'workspace>(
     path: &'workspace Path,
     member: Option<&'workspace Member>,
     workspace: &'workspace Workspace,
@@ -172,7 +171,8 @@ impl Scanner<'_> {
         )?;
         Ok(Declaration {
             package,
-            label: format!("[{section}] {key}"),
+            key: key.to_owned(),
+            section: section.to_owned(),
             version,
             msrv: msrv.cloned(),
             shared: shared.then(|| key.to_owned()),
