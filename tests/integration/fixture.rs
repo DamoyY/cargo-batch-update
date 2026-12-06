@@ -58,7 +58,7 @@ pub(super) fn git_dependency(folder: &Path) -> Result<(String, ObjectId), Box<dy
 pub(super) fn git_index(folder: &Path) -> Result<String, Box<dyn Error>> {
     let path = folder.join("git index");
     let repo = gix::init_bare(&path)?;
-    let data = repo.write_blob(index_entries("local-demo")?)?;
+    let data = repo.write_blob(index_entries("local-demo", false)?)?;
     let mut node = entry("local-demo", EntryKind::Blob, data.detach());
     for directory in ["ca", "lo"] {
         let subtree = repo.write_object(Tree {

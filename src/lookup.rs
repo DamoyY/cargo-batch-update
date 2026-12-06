@@ -1,9 +1,13 @@
-use crate::{Failure, Result, engine, manifest::Inventory, output::Phase, projects};
+use crate::{Failure, Result, manifest::Inventory, output::Phase};
 use alloc::collections::{BTreeMap, BTreeSet};
+use cargo::sources::source::Source;
+use core::cell::RefCell;
 use error_stack::{Report, ResultExt as _};
 use semver::Version;
 mod identity;
 mod query;
+mod scope;
+mod sparse;
 pub(super) mod versions;
 pub(super) use identity::Package;
 use versions::Release;
@@ -13,6 +17,12 @@ pub(super) enum Observation {
     Path(String, Version),
 }
 pub(super) struct Checks<'plan>(BTreeMap<&'plan Package, Result<Option<Observation>>>);
+pub(super) type Sources<'context> = Vec<Box<dyn Source + 'context>>;
+pub(super) struct Lookup<'plan, 'workspace> {
+    pub inventory: &'plan Inventory<'workspace>,
+    pub checks: Checks<'plan>,
+    pub sources: Sources<'workspace>,
+}
 impl Checks<'_> {
     pub fn get(&self, package: &Package) -> Option<&Result<Option<Observation>>> {
         self.0.get(package)
@@ -32,7 +42,7 @@ impl Checks<'_> {
 }
 pub(super) fn fetch<'plan, 'workspace>(
     inventories: &'plan [Inventory<'workspace>],
-) -> Result<Vec<(&'plan Inventory<'workspace>, Checks<'plan>)>> {
+) -> Result<Vec<Lookup<'plan, 'workspace>>> {
     let targets: Vec<BTreeSet<_>> = inventories
         .iter()
         .map(|inventory| {
@@ -46,21 +56,30 @@ pub(super) fn fetch<'plan, 'workspace>(
         .collect();
     let count = targets.iter().map(BTreeSet::len).sum();
     let progress = Phase::start("Resolve", count, "lookup");
+    let scopes = RefCell::new(scope::Scopes::new());
     inventories
         .iter()
         .zip(targets)
         .map(|(inventory, packages)| {
-            if packages.is_empty() {
-                return Ok((inventory, Checks(BTreeMap::new())));
-            }
-            let path = &inventory.workspace.root_manifest;
-            let root = projects::parent(path)?;
-            let checks = engine::run(root, |context| {
-                engine::configure_proxy(context)?;
-                query::collect(context, packages.into_iter(), &progress)
+            let workspace = inventory.workspace;
+            let engine = &workspace.engine;
+            let (checks, sources) = if packages.is_empty() {
+                (Checks(BTreeMap::new()), Vec::new())
+            } else {
+                engine
+                    .diagnose(query::collect(
+                        engine.context(),
+                        packages,
+                        &progress,
+                        &scopes,
+                    ))
+                    .attach_with(|| workspace.root_manifest.display().to_string())?
+            };
+            Ok(Lookup {
+                inventory,
+                checks,
+                sources,
             })
-            .attach_with(|| path.display().to_string())?;
-            Ok((inventory, Checks(checks)))
         })
         .collect()
 }

@@ -44,7 +44,7 @@ pub(super) fn execute(
             .iter()
             .map(|inventory| inventory.manifests.len())
             .sum(),
-        lookups: results.iter().map(|entry| entry.1.len()).sum(),
+        lookups: results.iter().map(|entry| entry.checks.len()).sum(),
         ..Summary::default()
     };
     let workspaces = check::all(&results, incompatible, output, &mut summary);
@@ -54,9 +54,10 @@ pub(super) fn execute(
     }
     let locking = Phase::start("Lock", workspaces.len(), "workspace");
     let mut lockfiles = Vec::new();
-    for workspace in &workspaces {
+    for (workspace, result) in workspaces.iter().zip(results) {
         let path = &workspace.inventory.workspace.root_manifest;
-        let lock_edit = resolve::plan(workspace).attach_with(|| output.path(path).to_string())?;
+        let lock_edit = resolve::plan(workspace, result.sources)
+            .attach_with(|| output.path(path).to_string())?;
         if let Some(lockfile) = lock_edit {
             lockfiles.push(lockfile);
         }

@@ -1,8 +1,8 @@
 use crate::{
-    Failure, Result, engine, files,
+    Failure, Result, files,
     lookup::Package,
     output::Phase,
-    projects::{self, Member, Workspace},
+    projects::{Member, Workspace},
 };
 use alloc::collections::BTreeMap;
 use cargo::workspace::Dependency;
@@ -35,17 +35,18 @@ pub(super) fn read(workspaces: &[Workspace]) -> Result<Vec<Inventory<'_>>> {
     workspaces
         .iter()
         .map(|workspace| {
-            let root = projects::parent(&workspace.root_manifest)?;
-            let manifests = engine::run(root, |context| {
+            let engine = &workspace.engine;
+            let manifests = engine.diagnose(
                 workspace
                     .manifests
                     .iter()
                     .map(|(path, member)| {
-                        let manifest = scan::read(path, member.as_ref(), workspace, context)?;
+                        let manifest =
+                            scan::read(path, member.as_ref(), workspace, engine.context())?;
                         Ok((path.as_path(), progress.completed(manifest)))
                     })
-                    .collect()
-            })?;
+                    .collect(),
+            )?;
             Ok(Inventory {
                 workspace,
                 manifests,

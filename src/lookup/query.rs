@@ -1,5 +1,7 @@
 use super::{
-    Observation, Package,
+    Checks, Observation, Package, Sources,
+    scope::Scopes,
+    sparse::Sparse,
     versions::{self, Release},
 };
 use crate::{Failure, Result, engine, output::Phase};
@@ -14,13 +16,16 @@ use cargo::{
     util::cache_lock::CacheLockMode,
     workspace::{Dependency, SourceId},
 };
+use core::cell::RefCell;
 use error_stack::{Report, ResultExt as _};
 use futures::{executor::block_on, future::join_all};
-pub(super) fn collect<'plan>(
-    context: &GlobalContext,
-    packages: impl Iterator<Item = &'plan Package>,
+type Checked<'plan> = (&'plan Package, Result<Option<Observation>>);
+pub(super) fn collect<'plan, 'context>(
+    context: &'context GlobalContext,
+    packages: impl IntoIterator<Item = &'plan Package>,
     progress: &Phase,
-) -> Result<BTreeMap<&'plan Package, Result<Option<Observation>>>> {
+    scopes: &RefCell<Scopes<'context>>,
+) -> Result<(Checks<'plan>, Sources<'context>)> {
     validate_replacements(context)?;
     let config = engine::result(
         SourceConfigMap::new(context),
@@ -32,12 +37,18 @@ pub(super) fn collect<'plan>(
     for package in packages {
         groups.entry(package.source).or_default().push(package);
     }
-    let checks = block_on(join_all(
-        groups
-            .into_iter()
-            .map(|(id, group)| query_group(&config, id, group, progress)),
-    ));
-    Ok(checks.into_iter().flatten().collect())
+    let queried =
+        block_on(join_all(groups.into_iter().map(|(id, group)| {
+            query_group(&config, id, group, progress, scopes)
+        })));
+    let mut checks = BTreeMap::new();
+    let mut sources = Vec::new();
+    for group in queried {
+        let (source, entries) = group?;
+        checks.extend(entries);
+        sources.extend(source);
+    }
+    Ok((Checks(checks), sources))
 }
 fn validate_replacements(context: &GlobalContext) -> Result<()> {
     let configured: Option<BTreeMap<String, SourceConfigDef>> = engine::result(
@@ -76,17 +87,18 @@ fn validate_replacements(context: &GlobalContext) -> Result<()> {
     clippy::future_not_send,
     reason = "Cargo sources and their global context run on the calling thread"
 )]
-async fn query_group<'plan>(
-    config: &SourceConfigMap<'_>,
+async fn query_group<'plan, 'context>(
+    config: &SourceConfigMap<'context>,
     id: SourceId,
     group: Vec<&'plan Package>,
     progress: &Phase,
-) -> Vec<(&'plan Package, Result<Option<Observation>>)> {
+    scopes: &RefCell<Scopes<'context>>,
+) -> Result<(Option<Box<dyn Source + 'context>>, Vec<Checked<'plan>>)> {
     let mut source = match engine::result(config.load(id), "could not load dependency source") {
         Ok(source) => source,
         Err(error) => {
             let cause = format!("{error:?}");
-            return group
+            let errors = group
                 .into_iter()
                 .map(|package| {
                     let report = Report::new(Failure("could not query dependency source"))
@@ -94,27 +106,40 @@ async fn query_group<'plan>(
                     (package, progress.completed(Err(report)))
                 })
                 .collect();
+            return Ok((None, errors));
         }
     };
     let effective = source.replaced_source_id();
     let remote = (effective.is_remote_registry() || effective.is_git())
         && effective.url().scheme() != "file";
     if remote && !config.gctx().network_allowed() {
-        return group
+        let skipped = group
             .into_iter()
             .map(|package| (package, progress.completed(Ok(None))))
             .collect();
+        return Ok((None, skipped));
     }
     source.set_quiet(true);
     source.invalidate_cache();
-    let reference = &*source;
-    join_all(group.into_iter().map(|package| async move {
+    let shared = if id.is_remote_registry() && effective.is_sparse() {
+        scopes.borrow_mut().queries(config.gctx())?
+    } else {
+        None
+    };
+    let reusable = shared.is_some();
+    let active: Box<dyn Source + 'context> = match shared {
+        Some(queries) => Box::new(Sparse::new(source, queries)),
+        None => source,
+    };
+    let reference = &*active;
+    let checks = join_all(group.into_iter().map(|package| async move {
         let result = inspect(reference, package)
             .await
             .attach_with(|| reference.describe());
         (package, progress.completed(result.map(Some)))
     }))
-    .await
+    .await;
+    Ok((reusable.then_some(active), checks))
 }
 #[expect(
     clippy::future_not_send,

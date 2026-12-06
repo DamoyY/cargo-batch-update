@@ -17,17 +17,18 @@ impl io::Write for Diagnostics {
 pub(super) fn result<T>(result: CargoResult<T>, context: &'static str) -> Result<T> {
     result.map_err(|error| Report::new(Failure(context)).attach(format!("{error:#}")))
 }
-pub(super) fn run<T>(
-    root: &Path,
-    operation: impl FnOnce(&mut GlobalContext) -> Result<T>,
-) -> Result<T> {
-    let home = result(cargo_home(root), "could not locate Cargo home")?;
-    let (writer, messages) = mpsc::channel();
-    let mut shell = Shell::from_write(Box::new(Diagnostics(writer)));
-    shell.set_verbosity(Verbosity::Quiet);
-    let mut context = GlobalContext::new(shell, root.to_path_buf(), home);
-    let outcome = (|| {
-        result(
+pub(super) struct Engine {
+    context: GlobalContext,
+    messages: mpsc::Receiver<Vec<u8>>,
+}
+impl Engine {
+    pub fn new(root: &Path) -> Result<Self> {
+        let home = result(cargo_home(root), "could not locate Cargo home")?;
+        let (writer, messages) = mpsc::channel();
+        let mut shell = Shell::from_write(Box::new(Diagnostics(writer)));
+        shell.set_verbosity(Verbosity::Quiet);
+        let mut context = GlobalContext::new(shell, root.to_path_buf(), home);
+        let configured = result(
             context.configure(
                 0,
                 true,
@@ -41,20 +42,43 @@ pub(super) fn run<T>(
             ),
             "could not load Cargo configuration",
         )
-        .attach_with(|| root.display().to_string())?;
-        operation(&mut context)
-    })();
-    outcome.map_err(|error| {
-        let bytes = messages.try_iter().flatten().collect::<Vec<_>>();
-        let diagnostics = String::from_utf8_lossy(&bytes);
-        if diagnostics.trim().is_empty() {
-            error
-        } else {
-            error.attach(diagnostics.trim().to_owned())
+        .attach_with(|| root.display().to_string());
+        let engine = Self { context, messages };
+        engine.diagnose(configured)?;
+        Ok(engine)
+    }
+    pub fn with_proxy(mut self) -> Result<Self> {
+        let configured = configure_proxy(&mut self.context);
+        self.diagnose(configured)
+            .attach_with(|| self.context.cwd().display().to_string())?;
+        Ok(self)
+    }
+    pub const fn context(&self) -> &GlobalContext {
+        &self.context
+    }
+    pub fn update<F>(&mut self, operation: F) -> Result<()>
+    where
+        F: FnOnce(&mut GlobalContext) -> Result<()>,
+    {
+        let outcome = operation(&mut self.context);
+        self.diagnose(outcome)
+    }
+    pub fn diagnose<T>(&self, outcome: Result<T>) -> Result<T> {
+        if outcome.is_ok() {
+            for _message in self.messages.try_iter() {}
         }
-    })
+        outcome.map_err(|error| {
+            let bytes = self.messages.try_iter().flatten().collect::<Vec<_>>();
+            let diagnostics = String::from_utf8_lossy(&bytes);
+            if diagnostics.trim().is_empty() {
+                error
+            } else {
+                error.attach(diagnostics.trim().to_owned())
+            }
+        })
+    }
 }
-pub(super) fn configure_proxy(context: &mut GlobalContext) -> Result<()> {
+fn configure_proxy(context: &mut GlobalContext) -> Result<()> {
     let configured: Option<String> = result(
         context.get(["http", "proxy"]),
         "could not load Cargo HTTP configuration",

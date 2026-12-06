@@ -1,5 +1,10 @@
 use crate::{
-    Failure, Result, engine, files::Snapshot, lookup::versions, manifest::Section, output::Phase,
+    Failure, Result,
+    engine::{self, Engine},
+    files::Snapshot,
+    lookup::versions,
+    manifest::Section,
+    output::Phase,
 };
 use alloc::collections::{BTreeMap, BTreeSet};
 use cargo::{
@@ -14,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(super) struct Workspace {
+    pub engine: Engine,
     pub root_manifest: PathBuf,
     pub manifests: BTreeMap<PathBuf, Option<Member>>,
     pub lockfile: Snapshot,
@@ -109,17 +115,27 @@ fn project_dirs(mut dirs: Vec<PathBuf>, list: Option<&Path>) -> Result<Vec<PathB
     Ok(dirs)
 }
 fn inspect(path: &Path) -> Result<Workspace> {
-    let root_path = engine::run(parent(path)?, |context| {
-        engine::result(
-            cargo::workspace::find_workspace_root(path, context),
+    let input_root = parent(path)?;
+    let probe = Engine::new(input_root)?;
+    let root_path = probe
+        .diagnose(engine::result(
+            cargo::workspace::find_workspace_root(path, probe.context()),
             "could not locate Cargo workspace root",
-        )
-    })
-    .attach_with(|| path.display().to_string())?;
-    let root_manifest = canonical(root_path.as_deref().unwrap_or(path))?;
+        ))
+        .attach_with(|| path.display().to_string())?;
+    let root_manifest = match root_path.as_deref() {
+        Some(root) if root != path => canonical(root)?,
+        _ => path.to_path_buf(),
+    };
     let root = parent(&root_manifest)?;
-    let (manifests, lockfile, resolved) = engine::run(root, |context| {
-        let workspace = engine::workspace(path, context)?;
+    let engine = if root == input_root {
+        probe
+    } else {
+        Engine::new(root)?
+    }
+    .with_proxy()?;
+    let (manifests, lockfile, resolved) = engine.diagnose((|| {
+        let workspace = engine::workspace(path, engine.context())?;
         let lockfile = Snapshot::read(workspace.lock_root().as_path_unlocked().join("Cargo.lock"))?;
         let resolved = engine::result(
             ops::load_pkg_lockfile(&workspace),
@@ -128,8 +144,9 @@ fn inspect(path: &Path) -> Result<Workspace> {
         lockfile.verify()?;
         let manifests = workspace_manifests(&workspace, &root_manifest, resolved.as_ref())?;
         Ok((manifests, lockfile, resolved))
-    })?;
+    })())?;
     Ok(Workspace {
+        engine,
         root_manifest,
         manifests,
         lockfile,
@@ -143,13 +160,10 @@ fn workspace_manifests(
 ) -> Result<BTreeMap<PathBuf, Option<Member>>> {
     let mut manifests = BTreeMap::new();
     for package in workspace.members() {
-        let locked = resolved.map_or_else(Vec::new, |resolve| {
-            let owner = resolve.iter().find(|&id| id == package.package_id());
-            owner
-                .into_iter()
-                .flat_map(|id| resolve.deps(id).map(|(dep, _)| dep))
-                .collect()
-        });
+        let locked = resolved
+            .into_iter()
+            .flat_map(|resolve| resolve.deps(package.package_id()).map(|(dep, _)| dep))
+            .collect();
         let member = Member {
             msrv: versions::rust_version(package.summary()),
             locked,

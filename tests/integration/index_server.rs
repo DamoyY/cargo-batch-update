@@ -13,6 +13,7 @@ use std::{
 };
 pub(super) const INDEX_CONFIG: &str = r#"{"dl":"{prefix}/{crate}/{version}"}"#;
 pub(super) const USER_AGENT: &str = "batch-upgrade-fixture";
+pub(super) const LIMITED_AGENT: &str = "batch-upgrade-fixture-limited";
 pub(super) fn checksum() -> String {
     "0".repeat(64)
 }
@@ -61,20 +62,25 @@ fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
     let mut request = String::new();
     reader.read_line(&mut request)?;
     let mut line = String::new();
-    let mut has_configured_agent = false;
+    let mut index_view = None;
     while reader.read_line(&mut line)? != 0 && line != "\r\n" {
-        if let Some((name, value)) = line.split_once(':') {
-            has_configured_agent |=
-                name.eq_ignore_ascii_case("user-agent") && value.trim() == USER_AGENT;
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("user-agent")
+        {
+            index_view = match value.trim() {
+                USER_AGENT => Some(false),
+                LIMITED_AGENT => Some(true),
+                _ => None,
+            };
         }
         line.clear();
     }
-    if !has_configured_agent {
+    let Some(limited) = index_view else {
         stream.write_all(
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )?;
         return Ok(request);
-    }
+    };
     let package = request
         .split_whitespace()
         .nth(1)
@@ -83,7 +89,7 @@ fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
     let body = if package == "config.json" {
         INDEX_CONFIG.replace("{prefix}", &format!("http://{}", stream.local_addr()?))
     } else {
-        index_entries(package)?
+        index_entries(package, limited)?
     };
     write!(
         stream,
@@ -92,7 +98,7 @@ fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
     )?;
     Ok(request)
 }
-pub(super) fn index_entries(package: &str) -> io::Result<String> {
+pub(super) fn index_entries(package: &str, limited: bool) -> io::Result<String> {
     let mut body = String::new();
     let checksum = checksum();
     let dependencies = if package == "batch-demo" {
@@ -109,6 +115,9 @@ pub(super) fn index_entries(package: &str) -> io::Result<String> {
         ("1.9.0", false, "1.88"),
         ("2.0.0", false, "1.85"),
     ] {
+        if limited && matches!(version, "1.2.1" | "1.9.0" | "2.0.0") {
+            continue;
+        }
         writeln!(
             body,
             r#"{{"name":"{package}","vers":"{version}","yanked":{yanked},"rust_version":"{msrv}","cksum":"{checksum}","deps":{dependencies},"features":{{}}}}"#

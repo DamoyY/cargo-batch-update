@@ -1,6 +1,8 @@
 use super::{Edit, ManifestEdits, WorkspaceEdits, locked::LockEdit, patches};
 use crate::{
-    Failure, Result, engine,
+    Failure, Result,
+    engine::{self, Engine},
+    lookup::Sources,
     manifest::{Manifest, Section},
     projects,
 };
@@ -11,21 +13,43 @@ use cargo::{
 };
 use error_stack::Report;
 use semver::VersionReq;
-pub(super) fn plan(edits: &WorkspaceEdits<'_, '_>) -> Result<Option<LockEdit>> {
-    let root = projects::parent(&edits.inventory.workspace.root_manifest)?;
-    engine::run(root, |context| resolve_workspace(edits, context))
-}
-fn resolve_workspace(
-    edits: &WorkspaceEdits<'_, '_>,
-    context: &mut GlobalContext,
+pub(super) fn plan<'workspace>(
+    edits: &WorkspaceEdits<'_, 'workspace>,
+    sources: Sources<'workspace>,
 ) -> Result<Option<LockEdit>> {
-    engine::configure_proxy(context)?;
     let workspace = edits.inventory.workspace;
+    let engine = &workspace.engine;
     edits.inventory.verify()?;
     let root_edits = edits.manifests.get(workspace.root_manifest.as_path());
-    if let Some(changes) = root_edits {
-        patches::project(context, changes)?;
+    if let Some(changes) = root_edits
+        && changes
+            .edits
+            .iter()
+            .any(|edit| edit.declaration.section.patch_name().is_some())
+    {
+        let mut patched = Engine::new(engine.context().cwd())?.with_proxy()?;
+        patched.update(|context| patches::project(context, changes))?;
+        return patched.diagnose(resolve_workspace(
+            edits,
+            root_edits,
+            patched.context(),
+            Vec::new(),
+        ));
     }
+    engine.diagnose(resolve_workspace(
+        edits,
+        root_edits,
+        engine.context(),
+        sources,
+    ))
+}
+fn resolve_workspace<'context>(
+    edits: &WorkspaceEdits<'_, '_>,
+    root_edits: Option<&ManifestEdits<'_, '_>>,
+    context: &'context GlobalContext,
+    sources: Sources<'context>,
+) -> Result<Option<LockEdit>> {
+    let workspace = edits.inventory.workspace;
     let mut native = engine::workspace(&workspace.root_manifest, context)?;
     project_requirements(&mut native, edits, root_edits)?;
     let path = native.lock_root().as_path_unlocked().join("Cargo.lock");
@@ -42,6 +66,14 @@ fn resolve_workspace(
     let previous = &workspace.lockfile.contents;
     let resolved = workspace.resolved.as_ref();
     let mut registry = engine::result(native.package_registry(), "could not load Cargo sources")?;
+    if context
+        .get_env_os("__CARGO_TEST_DEPENDENCY_CONFUSION_VULNERABILITY_DO_NOT_USE_THIS")
+        .is_none()
+    {
+        for source in sources {
+            registry.add_preloaded(source);
+        }
+    }
     let mut next = engine::result(
         ops::resolve_with_previous(
             &mut registry,
@@ -67,13 +99,15 @@ fn resolve_workspace(
         return Ok(None);
     }
     let version = ResolveVersion::with_rust_version(native.lowest_rust_version());
-    if next.version() < version {
+    let updated = if next.version() < version {
         next.set_version(version);
-    }
-    let updated = engine::result(
-        ops::resolve_to_string(&native, &next),
-        "could not encode Cargo.lock",
-    )?;
+        engine::result(
+            ops::resolve_to_string(&native, &next),
+            "could not encode Cargo.lock",
+        )?
+    } else {
+        contents
+    };
     workspace.lockfile.verify()?;
     Ok(Some(LockEdit::new(
         path,
@@ -101,6 +135,9 @@ fn project_requirements(
                 .attach(path.display().to_string())
             })?;
         let changes = edits.manifests.get(path.as_path());
+        if changes.is_none() && (root_edits.is_none() || manifest.inherited.is_empty()) {
+            continue;
+        }
         let summary = package
             .summary()
             .clone()

@@ -1,28 +1,28 @@
 use super::{Edit, ManifestEdits, WorkspaceEdits, status};
 use crate::{
     Failure,
-    lookup::Checks,
+    lookup::{Checks, Lookup},
     manifest::{Inventory, Manifest},
     output::{self, Output, Phase, Summary},
 };
 use error_stack::Report;
 pub(super) fn all<'plan, 'workspace>(
-    results: &[(&'plan Inventory<'workspace>, Checks<'plan>)],
+    results: &[Lookup<'plan, 'workspace>],
     incompatible: bool,
     output: &Output,
     summary: &mut Summary,
 ) -> Vec<WorkspaceEdits<'plan, 'workspace>> {
     let total = results
         .iter()
-        .flat_map(|entry| entry.0.manifests.values())
+        .flat_map(|entry| entry.inventory.manifests.values())
         .map(|file| file.declarations.len())
         .sum();
     let progress = Phase::start("Check", total, "declaration");
     results
         .iter()
         .map(|entry| {
-            let inventory = entry.0;
-            let checks = &entry.1;
+            let inventory = entry.inventory;
+            let checks = &entry.checks;
             let path = output.path(&inventory.workspace.root_manifest);
             progress.suspend(|| {
                 for (package, error) in checks.failures() {

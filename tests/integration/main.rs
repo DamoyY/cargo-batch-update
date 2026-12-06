@@ -2,6 +2,7 @@ use core::error::Error;
 use std::{fs, net::TcpListener};
 mod fixture;
 mod index_server;
+mod registry_scope;
 mod upgrade_flow;
 use cargo_lock::Lockfile;
 use fixture::{git_dependency, git_index, locked_version, write_fixture};
