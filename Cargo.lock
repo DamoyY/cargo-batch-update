@@ -112,9 +112,11 @@ name = "cargo-batch-upgrade"
 version = "0.1.0"
 dependencies = [
  "cargo-config2",
+ "cargo-lock",
  "cargo_metadata",
  "clap",
  "error-stack",
+ "git2",
  "rayon",
  "reqwest",
  "semver 1.0.28 (git+https://github.com/dtolnay/semver)",
@@ -132,6 +134,17 @@ dependencies = [
  "serde",
  "serde_derive",
  "toml",
+]
+
+[[package]]
+name = "cargo-lock"
+version = "11.1.0"
+source = "git+https://github.com/rustsec/rustsec#83bc6b2843995a3f2027941daa444649755fa87c"
+dependencies = [
+ "semver 1.0.28 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "toml",
+ "url",
 ]
 
 [[package]]
@@ -164,6 +177,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -435,6 +450,20 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+]
+
+[[package]]
+name = "git2"
+version = "0.22.0-rc.1"
+source = "git+https://github.com/rust-lang/git2-rs#b6cc67970864e713be300287a8a5478135fa406c"
+dependencies = [
+ "bitflags",
+ "libc",
+ "libgit2-sys",
+ "log",
+ "openssl-probe 0.1.6",
+ "openssl-sys",
+ "url",
 ]
 
 [[package]]
@@ -718,6 +747,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -733,6 +772,46 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libgit2-sys"
+version = "0.19.0-rc.1+2.0.0-rc.1"
+source = "git+https://github.com/rust-lang/git2-rs#b6cc67970864e713be300287a8a5478135fa406c"
+dependencies = [
+ "cc",
+ "libc",
+ "libssh2-sys",
+ "libz-sys",
+ "openssl-sys",
+ "pkg-config",
+]
+
+[[package]]
+name = "libssh2-sys"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fce5a0b125f6aeac93b304b35f7f1e9f054aad29ddac57091928e41df3ccd233"
+dependencies = [
+ "cc",
+ "libc",
+ "libz-sys",
+ "openssl-sys",
+ "pkg-config",
+ "semver 1.0.28 (registry+https://github.com/rust-lang/crates.io-index)",
+ "vcpkg",
+]
+
+[[package]]
+name = "libz-sys"
+version = "1.1.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -787,7 +866,7 @@ dependencies = [
  "libc",
  "log",
  "openssl",
- "openssl-probe",
+ "openssl-probe 0.2.2",
  "openssl-sys",
  "schannel",
  "security-framework",
@@ -831,6 +910,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "openssl-probe"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
 
 [[package]]
 name = "openssl-probe"
@@ -1407,10 +1492,12 @@ version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
+ "indexmap",
  "serde_core",
  "serde_spanned",
  "toml_datetime 1.1.3+spec-1.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "toml_parser 1.1.7+spec-1.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "toml_writer 1.2.0+spec-1.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "winnow",
 ]
 
@@ -1448,7 +1535,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0 (git+https://github.com/toml-rs/toml)",
  "toml_parser 1.1.7+spec-1.1.0 (git+https://github.com/toml-rs/toml)",
- "toml_writer",
+ "toml_writer 1.2.0+spec-1.1.0 (git+https://github.com/toml-rs/toml)",
  "winnow",
 ]
 
@@ -1468,6 +1555,12 @@ source = "git+https://github.com/toml-rs/toml#bb7cf00b39c785431b978ae1179bbbc888
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "toml_writer"

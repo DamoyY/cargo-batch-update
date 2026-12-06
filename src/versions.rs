@@ -1,4 +1,4 @@
-use crate::{Failure, Result, manifest::Declaration};
+use crate::{Failure, Result, manifest::Requirement};
 use core::cmp::Ordering;
 use error_stack::ResultExt as _;
 use semver::{BuildMetadata, Comparator, Op, Version, VersionReq};
@@ -20,13 +20,21 @@ pub(super) const fn comparator(requirement: &VersionReq) -> Option<&Comparator> 
         None
     }
 }
-pub(super) fn upgrade(
-    declaration: &Declaration,
-    releases: &[Release],
+pub(super) fn newest<'releases>(
+    requirement: &VersionReq,
+    releases: &'releases [Release],
+    msrv: Option<&Version>,
     incompatible: bool,
-) -> Option<String> {
-    let requirement = &declaration.requirement;
-    let current = comparator(requirement)?;
+) -> Option<&'releases Release> {
+    releases.iter().find(|release| {
+        (incompatible || requirement.matches(&release.version))
+            && msrv
+                .zip(release.msrv.as_ref())
+                .is_none_or(|(required, package)| package <= required)
+    })
+}
+pub(super) fn upgrade(requirement: &Requirement, version: &Version) -> Option<String> {
+    let current = comparator(&requirement.parsed)?;
     let lower_bound = Version {
         major: current.major,
         minor: current.minor.unwrap_or_default(),
@@ -34,25 +42,18 @@ pub(super) fn upgrade(
         pre: current.pre.clone(),
         build: BuildMetadata::EMPTY,
     };
-    let release = releases.iter().find(|release| {
-        release.version.cmp_precedence(&lower_bound) == Ordering::Greater
-            && (incompatible || requirement.matches(&release.version))
-            && declaration
-                .msrv
-                .as_ref()
-                .zip(release.msrv.as_ref())
-                .is_none_or(|(required, package)| package <= required)
-    })?;
+    if version.cmp_precedence(&lower_bound) != Ordering::Greater {
+        return None;
+    }
     let prefix = if current.op == Op::Tilde {
         "~"
     } else if current.op == Op::Exact {
         "="
-    } else if declaration.existing.trim_start().starts_with('^') {
+    } else if requirement.text.trim_start().starts_with('^') {
         "^"
     } else {
         ""
     };
-    let version = &release.version;
     Some(format!(
         "{prefix}{}.{}.{}",
         version.major, version.minor, version.patch
@@ -65,6 +66,6 @@ pub(super) fn rust_version(raw: &str) -> Result<Version> {
         _ => raw.to_owned(),
     };
     Version::parse(&normalized)
-        .change_context(Failure("invalid rust-version in sparse index"))
+        .change_context(Failure("invalid package rust-version"))
         .attach_with(|| raw.to_owned())
 }

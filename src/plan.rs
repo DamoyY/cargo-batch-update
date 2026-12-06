@@ -1,88 +1,142 @@
 use crate::{
-    Failure, Result, index,
-    manifest::{Declaration, Manifest},
-    sources::{Package, Source},
-    versions, write,
+    Failure, Result, lookup,
+    manifest::{Declaration, Manifest, Requirement},
+    sources::Package,
 };
 use alloc::collections::BTreeMap;
 use error_stack::Report;
-struct Usage<'manifest> {
-    manifest: &'manifest Manifest,
+mod status;
+mod write;
+struct Usage<'manifest, 'workspace> {
+    manifest: &'manifest Manifest<'workspace>,
     declaration: &'manifest Declaration,
+    requirement: &'manifest Requirement,
 }
 struct Edit<'manifest> {
     declaration: &'manifest Declaration,
+    requirement: &'manifest Requirement,
     replacement: String,
 }
-pub(super) fn execute(manifests: &[Manifest], dry_run: bool, incompatible: bool) -> Result<()> {
-    let mut packages: BTreeMap<&Package, Vec<Usage<'_>>> = BTreeMap::new();
+pub(super) fn execute(manifests: &[Manifest<'_>], dry_run: bool, incompatible: bool) -> Result<()> {
+    warn_on_mismatch(manifests);
+    let results = lookup::fetch(manifests)?;
+    let (registries, repositories, paths) = results.counts();
+    let mut checked = 0_usize;
+    let mut skipped = 0_usize;
+    let mut failed = 0_usize;
+    let mut plan = Vec::new();
     for manifest in manifests {
+        let mut edits = Vec::new();
         for declaration in &manifest.declarations {
-            packages
-                .entry(&declaration.package)
-                .or_default()
-                .push(Usage {
-                    manifest,
-                    declaration,
-                });
+            let Some(snapshot) = results.get(&declaration.package, manifest.offline()) else {
+                println!(
+                    "Skipped {} {} (Cargo offline mode)",
+                    manifest.path.display(),
+                    declaration.label
+                );
+                skipped += 1;
+                continue;
+            };
+            #[expect(
+                clippy::pattern_type_mismatch,
+                reason = "Multiple declarations can share the same lookup result"
+            )]
+            let result = match snapshot {
+                Ok(observation) => {
+                    status::inspect(manifest, declaration, manifests, observation, incompatible)
+                }
+                Err(error) => Err(Report::new(Failure("dependency source lookup failed"))
+                    .attach(format!("{}: {error:?}", declaration.package.source))),
+            };
+            match result {
+                Ok(candidate) => {
+                    checked += 1;
+                    if let Some((replacement, requirement)) =
+                        candidate.zip(declaration.version.as_ref())
+                    {
+                        edits.push(Edit {
+                            declaration,
+                            requirement,
+                            replacement,
+                        });
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "error: {} {}: {error:?}",
+                        manifest.path.display(),
+                        declaration.label
+                    );
+                    failed += 1;
+                }
+            }
+        }
+        if !edits.is_empty() {
+            plan.push((manifest, edits));
         }
     }
-    for (&package, usages) in &packages {
-        warn_on_mismatch(package, usages);
+    println!(
+        "Checked {checked} declarations across {} manifests ({registries} registry queries, {repositories} Git repositories, {paths} local paths, {skipped} offline, {failed} failed).",
+        manifests.len()
+    );
+    if failed != 0 && !dry_run {
+        return Err(Report::new(Failure(
+            "some dependency checks failed; upgrade plan not applied",
+        )));
     }
-    let requests: Vec<_> = packages
-        .iter()
-        .filter_map(|(&package, usages)| request(package, usages))
-        .collect();
-    let releases = index::fetch(&requests)?;
     let action = if dry_run { "Would update" } else { "Updated" };
-    let mut updated = 0;
-    let mut changed_files = 0_usize;
-    for manifest in manifests {
-        let edits: Vec<_> = manifest
-            .declarations
-            .iter()
-            .filter(|declaration| !declaration.offline)
-            .filter_map(|declaration| {
-                let available = releases.get(&declaration.package)?;
-                let replacement = versions::upgrade(declaration, available, incompatible)?;
-                Some(Edit {
-                    declaration,
-                    replacement,
-                })
-            })
-            .collect();
-        if edits.is_empty() {
-            continue;
-        }
+    let mut updated = 0_usize;
+    let changed = plan.len();
+    for (manifest, edits) in plan {
         if !dry_run {
             apply(manifest, &edits)?;
         }
-        for edit in &edits {
+        updated += edits.len();
+        for edit in edits {
             println!(
                 "{action} {} {}: {} -> {}",
                 manifest.path.display(),
                 edit.declaration.label,
-                edit.declaration.existing,
+                edit.requirement.text,
                 edit.replacement
             );
         }
-        updated += edits.len();
-        changed_files += 1;
     }
     println!(
-        "{action} {updated} declarations in {changed_files} of {} manifests ({} unique registry queries).",
+        "{action} {updated} declarations in {changed} of {} manifests ({registries} unique registry queries).",
         manifests.len(),
-        requests.len()
     );
+    if failed != 0 {
+        return Err(Report::new(Failure("some dependency checks failed")));
+    }
     Ok(())
 }
-fn warn_on_mismatch(package: &Package, usages: &[Usage<'_>]) {
-    if let Some((first, rest)) = usages.split_first()
-        && rest
+fn warn_on_mismatch(manifests: &[Manifest<'_>]) {
+    let mut packages: BTreeMap<&Package, Vec<Usage<'_, '_>>> = BTreeMap::new();
+    for manifest in manifests {
+        for declaration in &manifest.declarations {
+            if let Some(requirement) = declaration.version.as_ref() {
+                packages
+                    .entry(&declaration.package)
+                    .or_default()
+                    .push(Usage {
+                        manifest,
+                        declaration,
+                        requirement,
+                    });
+            }
+        }
+    }
+    for (package, usages) in packages {
+        let Some((first, rest)) = usages.split_first() else {
+            continue;
+        };
+        if !rest
             .iter()
-            .any(|usage| usage.declaration.requirement != first.declaration.requirement)
-    {
+            .any(|usage| usage.requirement.parsed != first.requirement.parsed)
+        {
+            continue;
+        }
         eprintln!(
             "warning: inconsistent version requirements for {} ({})",
             package.name, package.source
@@ -92,48 +146,17 @@ fn warn_on_mismatch(package: &Package, usages: &[Usage<'_>]) {
                 "  {} {} = {:?}",
                 usage.manifest.path.display(),
                 usage.declaration.label,
-                usage.declaration.existing
+                usage.requirement.text
             );
         }
     }
 }
-fn request<'package>(
-    package: &'package Package,
-    usages: &[Usage<'_>],
-) -> Option<(&'package Package, &'package reqwest::Url)> {
-    let mut eligible = usages
-        .iter()
-        .filter(|usage| versions::comparator(&usage.declaration.requirement).is_some());
-    if eligible.clone().any(|usage| usage.declaration.offline)
-        && matches!(package.source, Source::Sparse(_))
-    {
-        eprintln!("warning: skipping offline declarations of {}", package.name);
-    }
-    if !eligible.any(|usage| !usage.declaration.offline) {
-        return None;
-    }
-    #[expect(
-        clippy::pattern_type_mismatch,
-        reason = "Sparse index URLs are borrowed from their package"
-    )]
-    match &package.source {
-        Source::Sparse(url) => Some((package, url)),
-        Source::OtherRegistry(source) => {
-            eprintln!(
-                "warning: skipping {} (registry {source} has no HTTP sparse index)",
-                package.name
-            );
-            None
-        }
-        Source::Git(_) | Source::Path(_) => None,
-    }
-}
-fn apply(manifest: &Manifest, edits: &[Edit<'_>]) -> Result<()> {
+fn apply(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Result<()> {
     let mut contents = manifest.contents.clone();
     let mut reverse_order: Vec<_> = edits.iter().collect();
-    reverse_order.sort_unstable_by_key(|edit| core::cmp::Reverse(edit.declaration.span.start));
+    reverse_order.sort_unstable_by_key(|edit| core::cmp::Reverse(edit.requirement.span.start));
     for edit in reverse_order {
-        let span = &edit.declaration.span;
+        let span = &edit.requirement.span;
         let original = manifest.contents.get(span.clone()).ok_or_else(|| {
             Report::new(Failure("invalid TOML value span")).attach(format!(
                 "{} {}",

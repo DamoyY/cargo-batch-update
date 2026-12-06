@@ -3,13 +3,12 @@ use error_stack::Report;
 extern crate alloc;
 use core::fmt;
 use std::{env, path::PathBuf, process::ExitCode};
-mod index;
+mod lookup;
 mod manifest;
 mod plan;
 mod projects;
 mod sources;
 mod versions;
-mod write;
 #[global_allocator]
 static ALLOCATOR: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 type Result<T> = core::result::Result<T, Report<Failure>>;
@@ -32,10 +31,13 @@ struct Options {
     #[arg(
         long,
         value_name = "FILE",
-        help = "UTF-8 list with one directory per line. Relative paths start at the list's directory."
+        help = "list with one directory per line. Relative paths start at the list's directory."
     )]
     list: Option<PathBuf>,
-    #[arg(long, help = "Print the upgrade plan without writing any files.")]
+    #[arg(
+        long,
+        help = "Check dependencies and print the upgrade plan without writing project files."
+    )]
     dry_run: bool,
     #[arg(long, help = "Allow upgrades outside the current SemVer requirement.")]
     incompatible: bool,
@@ -56,9 +58,7 @@ fn run(options: Options) -> Result<()> {
     let workspaces = projects::discover(options.projects, options.list.as_deref())?;
     let mut manifests = Vec::new();
     for workspace in &workspaces {
-        for (path, msrv) in &workspace.manifests {
-            manifests.push(manifest::read(path, msrv.as_ref(), workspace)?);
-        }
+        manifests.extend(manifest::read(workspace)?);
     }
     plan::execute(&manifests, options.dry_run, options.incompatible)
 }

@@ -96,6 +96,7 @@ description = "Batch-upgrade dependency requirements across Cargo projects"
 
 [dependencies]
 cargo-config2 = { git = "https://github.com/taiki-e/cargo-config2" }
+cargo-lock = { git = "https://github.com/rustsec/rustsec" }
 cargo_metadata = { git = "https://github.com/oli-obk/cargo_metadata" }
 clap = { git = "https://github.com/clap-rs/clap", features = [
     "derive",
@@ -104,6 +105,10 @@ clap = { git = "https://github.com/clap-rs/clap", features = [
     "wrap_help",
 ] }
 error-stack = { git = "https://github.com/hashintel/hash" }
+git2 = { git = "https://github.com/rust-lang/git2-rs", features = [
+    "https",
+    "ssh",
+] }
 rayon = { git = "https://github.com/rayon-rs/rayon" }
 reqwest = { git = "https://github.com/seanmonstar/reqwest", default-features = false, features = [
     "blocking",
@@ -112,10 +117,10 @@ reqwest = { git = "https://github.com/seanmonstar/reqwest", default-features = f
     "system-proxy",
 ] }
 semver = { git = "https://github.com/dtolnay/semver" }
-tame-index = { git = "https://github.com/EmbarkStudios/tame-index", default-features = false }
-tempfile = { git = "https://github.com/Stebalien/tempfile" }
-toml_edit = { git = "https://github.com/toml-rs/toml" }
 snmalloc-rs = { git = "https://github.com/microsoft/snmalloc", features = [
     "native-cpu",
     "lto",
 ] }
+tame-index = { git = "https://github.com/EmbarkStudios/tame-index", default-features = false }
+tempfile = { git = "https://github.com/Stebalien/tempfile" }
+toml_edit = { git = "https://github.com/toml-rs/toml" }

@@ -1,8 +1,9 @@
 use crate::{
     Failure, Result,
-    projects::{self, Workspace},
+    projects::{self, Member, Workspace},
     sources::Package,
 };
+use alloc::collections::BTreeSet;
 use core::ops::Range;
 use error_stack::{Report, ResultExt as _};
 use semver::{Version, VersionReq};
@@ -12,26 +13,50 @@ use std::{
 };
 use toml_edit::{Document, Item, TableLike};
 const TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-pub(super) struct Manifest {
+pub(super) struct Manifest<'workspace> {
     pub path: PathBuf,
     pub contents: String,
     pub declarations: Vec<Declaration>,
+    pub workspace: &'workspace Workspace,
+    pub member: Option<&'workspace Member>,
+    pub inherited: BTreeSet<String>,
+}
+impl Manifest<'_> {
+    pub const fn offline(&self) -> bool {
+        matches!(self.workspace.config.net.offline, Some(true))
+    }
 }
 pub(super) struct Declaration {
     pub package: Package,
     pub label: String,
-    pub existing: String,
-    pub requirement: VersionReq,
-    pub span: Range<usize>,
+    pub version: Option<Requirement>,
     pub msrv: Option<Version>,
-    pub offline: bool,
+    pub shared: Option<String>,
+}
+pub(super) struct Requirement {
+    pub text: String,
+    pub parsed: VersionReq,
+    pub span: Range<usize>,
 }
 struct Scanner<'workspace> {
     workspace: &'workspace Workspace,
     folder: &'workspace Path,
+    member: Option<&'workspace Member>,
     declarations: Vec<Declaration>,
+    inherited: BTreeSet<String>,
 }
-pub(super) fn read(path: &Path, msrv: Option<&Version>, workspace: &Workspace) -> Result<Manifest> {
+pub(super) fn read(workspace: &Workspace) -> Result<Vec<Manifest<'_>>> {
+    workspace
+        .manifests
+        .iter()
+        .map(|(path, member)| read_manifest(path, member.as_ref(), workspace))
+        .collect()
+}
+fn read_manifest<'workspace>(
+    path: &'workspace Path,
+    member: Option<&'workspace Member>,
+    workspace: &'workspace Workspace,
+) -> Result<Manifest<'workspace>> {
     let contents = fs::read_to_string(path)
         .change_context(Failure("could not read Cargo.toml"))
         .attach_with(|| path.display().to_string())?;
@@ -42,8 +67,11 @@ pub(super) fn read(path: &Path, msrv: Option<&Version>, workspace: &Workspace) -
     let mut scanner = Scanner {
         workspace,
         folder,
+        member,
         declarations: Vec::new(),
+        inherited: BTreeSet::new(),
     };
+    let msrv = member.and_then(|entry| entry.msrv.as_ref());
     scanner.dependency_tables(document.as_table(), "", msrv)?;
     if let Some(targets) = document.get("target").and_then(Item::as_table_like) {
         for (target, item) in targets.iter() {
@@ -61,13 +89,24 @@ pub(super) fn read(path: &Path, msrv: Option<&Version>, workspace: &Workspace) -
             .manifests
             .values()
             .filter_map(Option::as_ref)
+            .filter_map(|entry| entry.msrv.as_ref())
             .min();
         scanner.table(shared, "workspace.dependencies", minimum_msrv)?;
+    }
+    if let Some(patches) = document.get("patch").and_then(Item::as_table_like) {
+        for (source, item) in patches.iter() {
+            if let Some(table) = item.as_table_like() {
+                scanner.table(table, &format!("patch.{source}"), msrv)?;
+            }
+        }
     }
     Ok(Manifest {
         path: path.to_owned(),
         contents,
         declarations: scanner.declarations,
+        workspace,
+        member,
+        inherited: scanner.inherited,
     })
 }
 impl Scanner<'_> {
@@ -91,18 +130,16 @@ impl Scanner<'_> {
         msrv: Option<&Version>,
     ) -> Result<()> {
         for (key, item) in table.iter() {
-            let Some(version) = version_item(item) else {
+            if item.get("workspace").and_then(Item::as_bool) == Some(true) {
+                self.inherited.insert(key.to_owned());
                 continue;
-            };
-            let label = format!("[{section}] {key}");
-            let declaration = self
-                .declaration(key, item, version, label, msrv)
-                .attach_with(|| {
-                    format!(
-                        "{} [{section}] {key}",
-                        self.folder.join("Cargo.toml").display()
-                    )
-                })?;
+            }
+            let declaration = self.declaration(key, item, section, msrv).attach_with(|| {
+                format!(
+                    "{} [{section}] {key}",
+                    self.folder.join("Cargo.toml").display()
+                )
+            })?;
             self.declarations.push(declaration);
         }
         Ok(())
@@ -111,36 +148,52 @@ impl Scanner<'_> {
         &self,
         key: &str,
         item: &Item,
-        version: &Item,
-        label: String,
+        section: &str,
         msrv: Option<&Version>,
     ) -> Result<Declaration> {
-        let existing = version
-            .as_str()
-            .ok_or_else(|| Report::new(Failure("dependency version must be a TOML string")))?;
-        let requirement = VersionReq::parse(existing)
-            .change_context(Failure("invalid dependency version requirement"))
-            .attach_with(|| existing.to_owned())?;
-        let span = version
-            .span()
-            .ok_or_else(|| Report::new(Failure("missing TOML value span")))?;
-        let package = Package::new(key, item, self.folder, &self.workspace.config)?;
-        let offline = self.workspace.config.net.offline == Some(true);
+        let value = if item.is_str() {
+            Some(item)
+        } else {
+            item.get("version")
+        };
+        let version = value.map(Requirement::parse).transpose()?;
+        let shared = section == "workspace.dependencies";
+        let resolved_path = if item.get("base").is_some() {
+            self.workspace.dependency_path(self.member, key, section)
+        } else {
+            None
+        };
+        let package = Package::new(
+            key,
+            item,
+            self.folder,
+            resolved_path,
+            &self.workspace.config,
+        )?;
         Ok(Declaration {
             package,
-            label,
-            existing: existing.to_owned(),
-            requirement,
-            span,
+            label: format!("[{section}] {key}"),
+            version,
             msrv: msrv.cloned(),
-            offline,
+            shared: shared.then(|| key.to_owned()),
         })
     }
 }
-fn version_item(item: &Item) -> Option<&Item> {
-    if item.is_str() {
-        Some(item)
-    } else {
-        item.get("version")
+impl Requirement {
+    fn parse(value: &Item) -> Result<Self> {
+        let text = value
+            .as_str()
+            .ok_or_else(|| Report::new(Failure("dependency version must be a TOML string")))?;
+        let parsed = VersionReq::parse(text)
+            .change_context(Failure("invalid dependency version requirement"))
+            .attach_with(|| text.to_owned())?;
+        let span = value
+            .span()
+            .ok_or_else(|| Report::new(Failure("missing TOML value span")))?;
+        Ok(Self {
+            text: text.to_owned(),
+            parsed,
+            span,
+        })
     }
 }

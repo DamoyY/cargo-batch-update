@@ -1,6 +1,7 @@
 use crate::{Failure, Result, projects};
 use alloc::collections::BTreeSet;
 use cargo_config2::Config;
+use cargo_lock::{SourceId, package::GitReference};
 use core::fmt;
 use error_stack::{Report, ResultExt as _};
 use reqwest::Url;
@@ -16,10 +17,16 @@ pub(super) struct Package {
 }
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Source {
-    Sparse(Url),
-    OtherRegistry(String),
-    Git(String),
+    Registry { id: SourceId, index: Index },
+    Git(SourceId),
     Path(PathBuf),
+}
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Index {
+    Sparse(Url),
+    Git(Url),
+    Local(PathBuf),
+    Directory(PathBuf),
 }
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,36 +35,110 @@ impl fmt::Display for Source {
             reason = "Match ergonomics borrow the non-Copy source values"
         )]
         match self {
-            Self::Sparse(url) => url.fmt(f),
-            Self::OtherRegistry(source) | Self::Git(source) => f.write_str(source),
+            Self::Registry { id, index: _ } | Self::Git(id) => id.fmt(f),
             Self::Path(path) => path.display().fmt(f),
         }
     }
 }
+impl fmt::Display for Index {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "Match ergonomics borrow the non-Copy index values"
+        )]
+        match self {
+            Self::Sparse(url) | Self::Git(url) => url.fmt(f),
+            Self::Local(path) | Self::Directory(path) => path.display().fmt(f),
+        }
+    }
+}
 impl Package {
-    pub fn new(key: &str, item: &Item, folder: &Path, config: &Config) -> Result<Self> {
+    pub fn new(
+        key: &str,
+        item: &Item,
+        folder: &Path,
+        resolved_path: Option<&Path>,
+        config: &Config,
+    ) -> Result<Self> {
         let name = field(item, "package").unwrap_or(key);
         let source = if let Some(url) = field(item, "git") {
-            Source::Git(url.to_owned())
+            Source::Git(git_id(item, url)?)
         } else if let Some(path) = field(item, "path") {
-            Source::Path(projects::canonical(&folder.join(path))?)
+            let absolute = resolved_path.map_or_else(|| folder.join(path), Path::to_path_buf);
+            Source::Path(projects::canonical(&absolute)?)
         } else {
-            registry(config, field(item, "registry").unwrap_or(CRATES_IO))?
-        };
-        let actual_name = match source {
-            Source::Sparse(_) | Source::OtherRegistry(_) => name.to_ascii_lowercase(),
-            Source::Git(_) | Source::Path(_) => name.to_owned(),
+            let registry_name = field(item, "registry").unwrap_or(CRATES_IO);
+            Source::Registry {
+                id: registry_id(registry_name, configured_index(config, registry_name))?,
+                index: registry(config, registry_name)?,
+            }
         };
         Ok(Self {
-            name: actual_name,
+            name: name.to_owned(),
             source,
         })
     }
 }
+impl Source {
+    pub fn matches_lock(&self, locked: &SourceId) -> bool {
+        #[expect(
+            clippy::pattern_type_mismatch,
+            reason = "Lock matching only borrows package sources"
+        )]
+        match self {
+            Self::Registry { id, index: _ } => {
+                locked.is_registry()
+                    && ((id.is_default_registry() && locked.is_default_registry())
+                        || normalize_url(id.url()) == normalize_url(locked.url()))
+            }
+            Self::Git(id) => {
+                locked.git_reference() == id.git_reference()
+                    && normalize_url(id.url()) == normalize_url(locked.url())
+            }
+            Self::Path(_) => false,
+        }
+    }
+}
+fn normalize_url(url: &Url) -> &str {
+    url.as_str().trim_end_matches('/').trim_end_matches(".git")
+}
+fn git_id(item: &Item, address: &str) -> Result<SourceId> {
+    let url = Url::parse(address)
+        .change_context(Failure("invalid Git dependency URL"))
+        .attach_with(|| address.to_owned())?;
+    let reference = [
+        field(item, "branch").map(|value| GitReference::Branch(value.to_owned())),
+        field(item, "tag").map(|value| GitReference::Tag(value.to_owned())),
+        field(item, "rev").map(|value| GitReference::Rev(value.to_owned())),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .unwrap_or(GitReference::DefaultBranch);
+    SourceId::for_git(&url, reference).change_context(Failure("invalid Git dependency source"))
+}
 fn field<'item>(item: &'item Item, name: &str) -> Option<&'item str> {
     item.get(name)?.as_str()
 }
-fn registry(config: &Config, initial: &str) -> Result<Source> {
+fn configured_index<'config>(config: &'config Config, name: &str) -> Option<&'config str> {
+    config.registries.get(name)?.index.as_deref()
+}
+fn registry_id(name: &str, index: Option<&str>) -> Result<SourceId> {
+    let address = index
+        .or_else(|| (name == CRATES_IO).then_some(CRATES_IO_SPARSE))
+        .ok_or_else(|| {
+            Report::new(Failure("Cargo registry has no index URL")).attach(name.to_owned())
+        })?;
+    let raw = if address.starts_with("sparse+") {
+        address.to_owned()
+    } else {
+        format!("registry+{address}")
+    };
+    SourceId::from_url(&raw)
+        .change_context(Failure("invalid Cargo registry source"))
+        .attach(raw)
+}
+fn registry(config: &Config, initial: &str) -> Result<Index> {
     let mut visited = BTreeSet::new();
     let mut name = initial;
     loop {
@@ -70,23 +151,15 @@ fn registry(config: &Config, initial: &str) -> Result<Source> {
             name = replacement;
             continue;
         }
-        if let Some(local) = source.and_then(|entry| {
-            entry
-                .local_registry
-                .as_deref()
-                .or(entry.directory.as_deref())
-        }) {
-            return Ok(Source::OtherRegistry(local.display().to_string()));
+        if let Some(local) = source.and_then(|entry| entry.local_registry.as_ref()) {
+            return Ok(Index::Local(projects::canonical(local)?));
         }
-        if let Some(git) = source.and_then(|entry| entry.git.as_deref()) {
-            return Ok(Source::OtherRegistry(git.to_owned()));
+        if let Some(directory) = source.and_then(|entry| entry.directory.as_ref()) {
+            return Ok(Index::Directory(projects::canonical(directory)?));
         }
         let url = source
             .and_then(|entry| entry.registry.as_deref())
-            .or_else(|| {
-                let entry = config.registries.get(name)?;
-                entry.index.as_deref()
-            });
+            .or_else(|| configured_index(config, name));
         return match url {
             Some(index) => index_source(index),
             None if name == CRATES_IO => index_source(CRATES_IO_SPARSE),
@@ -96,23 +169,20 @@ fn registry(config: &Config, initial: &str) -> Result<Source> {
         };
     }
 }
-fn index_source(index: &str) -> Result<Source> {
-    let address = if index.trim_end_matches('/').trim_end_matches(".git") == CRATES_IO_GIT {
-        CRATES_IO_SPARSE
-    } else {
-        index
+fn index_source(index: &str) -> Result<Index> {
+    let address = match index.trim_end_matches('/').trim_end_matches(".git") {
+        CRATES_IO_GIT => CRATES_IO_SPARSE,
+        _ => index,
     };
-    let Some(http_url) = address.strip_prefix("sparse+") else {
-        return Ok(Source::OtherRegistry(address.to_owned()));
-    };
-    let mut url = Url::parse(http_url)
-        .change_context(Failure("invalid sparse index URL"))
-        .attach_with(|| http_url.to_owned())?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Ok(Source::OtherRegistry(address.to_owned()));
+    let sparse = address.strip_prefix("sparse+");
+    let mut url = Url::parse(sparse.unwrap_or(address))
+        .change_context(Failure("invalid registry index URL"))
+        .attach_with(|| address.to_owned())?;
+    if sparse.is_none() {
+        return Ok(Index::Git(url));
     }
     if !url.path().ends_with('/') {
         url.set_path(&format!("{}/", url.path()));
     }
-    Ok(Source::Sparse(url))
+    Ok(Index::Sparse(url))
 }
