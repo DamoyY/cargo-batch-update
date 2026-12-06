@@ -105,9 +105,14 @@ clap = { git = "https://github.com/clap-rs/clap", features = [
     "wrap_help",
 ] }
 error-stack = { git = "https://github.com/hashintel/hash" }
-git2 = { git = "https://github.com/rust-lang/git2-rs", features = [
-    "https",
-    "ssh",
+gix = { git = "https://github.com/GitoxideLabs/gitoxide", default-features = false, features = [
+    "blocking-http-transport-curl-openssl",
+    "sha1",
+] }
+hyper-util = { git = "https://github.com/hyperium/hyper-util", default-features = false, features = [
+    "client-legacy-http-connector",
+    "client-proxy",
+    "client-proxy-system",
 ] }
 rayon = { git = "https://github.com/rayon-rs/rayon" }
 reqwest = { git = "https://github.com/seanmonstar/reqwest", default-features = false, features = [
@@ -124,3 +129,6 @@ snmalloc-rs = { git = "https://github.com/microsoft/snmalloc", features = [
 tame-index = { git = "https://github.com/EmbarkStudios/tame-index", default-features = false }
 tempfile = { git = "https://github.com/Stebalien/tempfile" }
 toml_edit = { git = "https://github.com/toml-rs/toml" }
+
+[patch.crates-io]
+hyper-util = { git = "https://github.com/hyperium/hyper-util" }

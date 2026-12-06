@@ -35,7 +35,8 @@ impl fmt::Display for Source {
             reason = "Match ergonomics borrow the non-Copy source values"
         )]
         match self {
-            Self::Registry { id, index: _ } | Self::Git(id) => id.fmt(f),
+            Self::Registry { id: _, index } => index.fmt(f),
+            Self::Git(id) => id.fmt(f),
             Self::Path(path) => path.display().fmt(f),
         }
     }

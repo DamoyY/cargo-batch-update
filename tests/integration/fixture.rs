@@ -4,7 +4,15 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use git2::{Oid, Repository, Signature};
+use gix::{
+    ObjectId, Repository,
+    actor::SignatureRef,
+    objs::{
+        Kind, Tree,
+        tree::{Entry, EntryKind},
+    },
+    refs::transaction::PreviousValue,
+};
 use reqwest::Url;
 use std::{
     fs,
@@ -19,25 +27,74 @@ pub(super) fn write_fixture(folder: &Path, path: &str, text: &str) -> io::Result
     fs::create_dir_all(output.parent().expect("fixture path has a parent"))?;
     fs::write(output, text)
 }
-pub(super) fn git_dependency(folder: &Path) -> Result<(Url, Oid), Box<dyn Error>> {
-    let remote = folder.join("remote");
-    write_fixture(
-        &remote,
-        "Cargo.toml",
-        "[package]\nname = 'git-demo'\nversion = '0.1.0'\n",
+pub(super) fn git_dependency(folder: &Path) -> Result<(Url, ObjectId), Box<dyn Error>> {
+    let remote = folder.join("git dependency");
+    let repo = gix::init(&remote)?;
+    fs::write(repo.git_dir().join("HEAD"), "ref: refs/heads/updates\n")?;
+    let manifest = repo.write_blob("[package]\nname = 'git-demo'\nversion = '0.1.0'\n")?;
+    let lib = repo.write_blob("")?;
+    let src = repo.write_object(Tree {
+        entries: vec![entry("lib.rs", EntryKind::Blob, lib.detach())],
+    })?;
+    let commit = commit(
+        &repo,
+        vec![
+            entry("Cargo.toml", EntryKind::Blob, manifest.detach()),
+            entry("src", EntryKind::Tree, src.detach()),
+        ],
     )?;
-    write_fixture(&remote, "src/lib.rs", "")?;
-    let repo = Repository::init(&remote)?;
-    repo.set_head("refs/heads/updates")?;
-    let mut index = repo.index()?;
-    index.add_path(Path::new("Cargo.toml"))?;
-    index.add_path(Path::new("src/lib.rs"))?;
-    let tree = repo.find_tree(index.write_tree()?)?;
-    let author = Signature::now("fixture", "fixture@example.com")?;
-    let commit = repo.commit(Some("HEAD"), &author, &author, "Initial", &tree, &[])?;
+    repo.tag(
+        "v1",
+        commit,
+        Kind::Commit,
+        Some(author()),
+        "Release",
+        PreviousValue::MustNotExist,
+    )?;
     let url = Url::from_directory_path(remote)
         .map_err(|()| io::Error::other("invalid Git fixture path"))?;
     Ok((url, commit))
+}
+pub(super) fn git_index(folder: &Path) -> Result<Url, Box<dyn Error>> {
+    let path = folder.join("git index");
+    let repo = gix::init_bare(&path)?;
+    let data = repo.write_blob(index_entries("local-demo")?)?;
+    let mut node = entry("local-demo", EntryKind::Blob, data.detach());
+    for directory in ["ca", "lo"] {
+        let subtree = repo.write_object(Tree {
+            entries: vec![node],
+        })?;
+        node = entry(directory, EntryKind::Tree, subtree.detach());
+    }
+    commit(&repo, vec![node])?;
+    Ok(Url::from_directory_path(path).map_err(|()| io::Error::other("invalid Git index path"))?)
+}
+fn entry(name: &str, kind: EntryKind, oid: ObjectId) -> Entry {
+    Entry {
+        mode: kind.into(),
+        filename: name.into(),
+        oid,
+    }
+}
+fn author() -> SignatureRef<'static> {
+    SignatureRef {
+        name: "fixture".into(),
+        email: "fixture@example.com".into(),
+        time: "1 +0000",
+    }
+}
+fn commit(repo: &Repository, entries: Vec<Entry>) -> gix::Result<ObjectId> {
+    let tree = repo.write_object(Tree { entries })?;
+    Ok(repo
+        .commit_as(
+            author(),
+            author(),
+            "HEAD",
+            "Initial",
+            tree,
+            core::iter::empty::<ObjectId>(),
+        )?
+        .detach())
 }
 pub(super) fn invoke(
     folder: &Path,
@@ -90,6 +147,15 @@ fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
         .nth(1)
         .and_then(|path| path.rsplit('/').next())
         .ok_or_else(|| io::Error::other("missing crate name in index request"))?;
+    let body = index_entries(package)?;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(request)
+}
+fn index_entries(package: &str) -> io::Result<String> {
     let mut body = String::new();
     let checksum = "0".repeat(64);
     for (version, yanked, msrv) in [
@@ -105,10 +171,5 @@ fn serve_entry(mut stream: &TcpStream) -> io::Result<String> {
             r#"{{"name":"{package}","vers":"{version}","yanked":{yanked},"rust_version":"{msrv}","cksum":"{checksum}","deps":[],"features":{{}}}}"#
         ).map_err(io::Error::other)?;
     }
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    Ok(request)
+    Ok(body)
 }

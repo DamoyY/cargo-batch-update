@@ -80,21 +80,18 @@ fn git_entries<'names>(url: &Url, names: &[&'names str]) -> Result<Checked<'name
     let checkout = git::open_index(url)?;
     let repo = checkout.repository();
     let failure = || Failure("could not read Git registry index");
-    let head = repo
-        .head()
-        .change_context_lazy(failure)?
-        .peel_to_tree()
-        .change_context_lazy(failure)?;
+    let head = repo.head_tree().change_context_lazy(failure)?;
     Ok(names
         .iter()
         .map(|&name| {
             let lookup = || {
                 let relative = entry_path(name)?;
                 let entry = head
-                    .get_path(Path::new(&relative))
-                    .change_context_lazy(failure)?;
+                    .lookup_entry_by_path(&relative)
+                    .change_context_lazy(failure)?
+                    .ok_or_else(|| Report::new(failure()).attach(relative))?;
                 let blob = repo.find_blob(entry.id()).change_context_lazy(failure)?;
-                releases(blob.content())
+                releases(&blob.data)
             };
             (name, lookup())
         })

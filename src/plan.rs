@@ -1,7 +1,6 @@
 use crate::{
     Failure, Result, lookup,
     manifest::{Declaration, Manifest, Requirement},
-    sources::Package,
 };
 use alloc::collections::BTreeMap;
 use error_stack::Report;
@@ -19,7 +18,7 @@ struct Edit<'manifest> {
 }
 pub(super) fn execute(manifests: &[Manifest<'_>], dry_run: bool, incompatible: bool) -> Result<()> {
     warn_on_mismatch(manifests);
-    let results = lookup::fetch(manifests)?;
+    let results = lookup::fetch(manifests);
     let (registries, repositories, paths) = results.counts();
     let mut checked = 0_usize;
     let mut skipped = 0_usize;
@@ -112,12 +111,12 @@ pub(super) fn execute(manifests: &[Manifest<'_>], dry_run: bool, incompatible: b
     Ok(())
 }
 fn warn_on_mismatch(manifests: &[Manifest<'_>]) {
-    let mut packages: BTreeMap<&Package, Vec<Usage<'_, '_>>> = BTreeMap::new();
+    let mut packages: BTreeMap<&str, Vec<Usage<'_, '_>>> = BTreeMap::new();
     for manifest in manifests {
         for declaration in &manifest.declarations {
             if let Some(requirement) = declaration.version.as_ref() {
                 packages
-                    .entry(&declaration.package)
+                    .entry(declaration.package.name.as_str())
                     .or_default()
                     .push(Usage {
                         manifest,
@@ -127,7 +126,7 @@ fn warn_on_mismatch(manifests: &[Manifest<'_>]) {
             }
         }
     }
-    for (package, usages) in packages {
+    for (name, usages) in packages {
         let Some((first, rest)) = usages.split_first() else {
             continue;
         };
@@ -137,16 +136,14 @@ fn warn_on_mismatch(manifests: &[Manifest<'_>]) {
         {
             continue;
         }
-        eprintln!(
-            "warning: inconsistent version requirements for {} ({})",
-            package.name, package.source
-        );
+        eprintln!("warning: inconsistent version requirements for {name}");
         for usage in usages {
             eprintln!(
-                "  {} {} = {:?}",
+                "  {} {} = {:?} ({})",
                 usage.manifest.path.display(),
                 usage.declaration.label,
-                usage.requirement.text
+                usage.requirement.text,
+                usage.declaration.package.source
             );
         }
     }

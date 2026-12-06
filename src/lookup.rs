@@ -67,7 +67,7 @@ impl<'plan> Target<'plan> {
         }
     }
 }
-pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Result<Results<'plan>> {
+pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Results<'plan> {
     let mut targets = BTreeSet::new();
     for manifest in manifests {
         for declaration in &manifest.declarations {
@@ -89,9 +89,6 @@ pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Result<Results<'
             Target::Path(path) => paths.push(path),
         }
     }
-    if !repositories.is_empty() || groups.keys().any(|index| matches!(index, Index::Git(_))) {
-        git::set_timeouts()?;
-    }
     let registries = groups.into_par_iter().flat_map_iter(|(index, names)| {
         registry::lookup_group(index, names)
             .into_iter()
@@ -111,5 +108,5 @@ pub(super) fn fetch<'plan>(manifests: &'plan [Manifest<'_>]) -> Result<Results<'
             projects::local_version(path).map(|(name, version)| Observation::Path(name, version)),
         )
     });
-    Ok(Results(registries.chain(git).chain(local).collect()))
+    Results(registries.chain(git).chain(local).collect())
 }

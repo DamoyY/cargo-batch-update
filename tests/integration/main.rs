@@ -1,7 +1,7 @@
 use core::error::Error;
 use std::{fs, net::TcpListener};
 mod fixture;
-use fixture::{git_dependency, invoke, write_fixture};
+use fixture::{git_dependency, git_index, invoke, write_fixture};
 const ROOT: &str = "\
 [workspace]
 members = ['member']
@@ -28,7 +28,7 @@ edition = '2024'\r\n\
 version = \"~1.1.0\" # keep CRLF\r\n\
 [dependencies]\r\n\
 floating = '*'\r\n\
-local-demo = { path = '../local' }\r\n\
+local-demo = { path = '../local', version = '~3.2.0' }\r\n\
 [dev-dependencies]\r\n\
 bounded = '>=1, <2'\r\n\
 ";
@@ -54,11 +54,12 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
     let folder = fixture.path();
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
+    let index = git_index(folder)?;
     write_fixture(
         folder,
         ".cargo/config.toml",
         &format!(
-            "[source.crates-io]\nreplace-with = 'test'\n[source.test]\nregistry = 'sparse+http://{}/'\n",
+            "[source.crates-io]\nreplace-with = 'test'\n[source.test]\nregistry = 'sparse+http://{}/'\n[registries.test-git]\nindex = '{index}'\n",
             listener.local_addr()?
         ),
     )?;
@@ -71,7 +72,12 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
     write_fixture(folder, "local/src/lib.rs", "")?;
     write_fixture(folder, "leaf/src/lib.rs", "")?;
     let (url, commit) = git_dependency(folder)?;
-    let leaf = format!("{LEAF}git-demo = {{ git = '{url}', branch = 'updates' }}\r\n");
+    let leaf = format!(
+        "{LEAF}git-demo = {{ git = '{url}', branch = 'updates' }}\r\n\
+        git-tag = {{ package = 'git-demo', git = '{url}', tag = 'v1' }}\r\n\
+        git-head = {{ package = 'git-demo', git = '{url}' }}\r\n\
+        git-index-demo = {{ package = 'local-demo', version = '~1.1.0', registry = 'test-git' }}\r\n",
+    );
     write_fixture(folder, leaf_path, &leaf)?;
     write_fixture(folder, "leaf/Cargo.lock", LOCK)?;
     write_fixture(folder, "work space/Cargo.lock", "version = 4\n")?;
@@ -98,7 +104,13 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
             "{stderr}"
         );
         assert!(
-            stdout.contains("2 declarations in 2 of 3 manifests (3 unique registry queries)"),
+            stderr.contains("inconsistent version requirements for local-demo")
+                && stderr.contains("[dependencies] local-demo = \"~3.2.0\"")
+                && stderr.contains("[dev-dependencies] git-index-demo = \"~1.1.0\""),
+            "{stderr}"
+        );
+        assert!(
+            stdout.contains("3 declarations in 2 of 3 manifests (4 unique registry queries)"),
             "{stdout}"
         );
         assert!(
@@ -113,8 +125,9 @@ fn batch_checks_sources_and_reuses_registry_entries() -> Result<(), Box<dyn Erro
             stdout.contains("(local-demo): local version 3.2.1"),
             "{stdout}"
         );
-        assert!(
-            stdout.contains(&format!("Git reference {commit}")),
+        assert_eq!(
+            stdout.matches(&format!("Git reference {commit}")).count(),
+            3,
             "{stdout}"
         );
         assert_eq!(
