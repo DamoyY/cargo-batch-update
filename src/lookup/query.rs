@@ -16,15 +16,15 @@ use cargo::{
     util::cache_lock::CacheLockMode,
     workspace::{Dependency, SourceId},
 };
-use core::cell::RefCell;
 use error_stack::{Report, ResultExt as _};
 use futures::{executor::block_on, future::join_all};
 type Checked<'plan> = (&'plan Package, Result<Option<Observation>>);
+type Loaded<'context> = (Box<dyn Source + 'context>, bool);
 pub(super) fn collect<'plan, 'context>(
     context: &'context GlobalContext,
     packages: impl IntoIterator<Item = &'plan Package>,
     progress: &Phase,
-    scopes: &RefCell<Scopes<'context>>,
+    scopes: &mut Scopes<'context>,
 ) -> Result<(Checks<'plan>, Sources<'context>)> {
     validate_replacements(context)?;
     let config = engine::result(
@@ -39,12 +39,11 @@ pub(super) fn collect<'plan, 'context>(
     }
     let queried =
         block_on(join_all(groups.into_iter().map(|(id, group)| {
-            query_group(&config, id, group, progress, scopes)
+            query_group(load(&config, id, scopes), group, progress)
         })));
     let mut checks = BTreeMap::new();
     let mut sources = Vec::new();
-    for group in queried {
-        let (source, entries) = group?;
+    for (source, entries) in queried {
         checks.extend(entries);
         sources.extend(source);
     }
@@ -83,53 +82,53 @@ fn validate_replacements(context: &GlobalContext) -> Result<()> {
     }
     Ok(())
 }
-#[expect(
-    clippy::future_not_send,
-    reason = "Cargo sources and their global context run on the calling thread"
-)]
-async fn query_group<'plan, 'context>(
+fn load<'context>(
     config: &SourceConfigMap<'context>,
     id: SourceId,
-    group: Vec<&'plan Package>,
-    progress: &Phase,
-    scopes: &RefCell<Scopes<'context>>,
-) -> Result<(Option<Box<dyn Source + 'context>>, Vec<Checked<'plan>>)> {
-    let mut source = match engine::result(config.load(id), "could not load dependency source") {
-        Ok(source) => source,
-        Err(error) => {
-            let cause = format!("{error:?}");
-            let errors = group
-                .into_iter()
-                .map(|package| {
-                    let report = Report::new(Failure("could not query dependency source"))
-                        .attach(cause.clone());
-                    (package, progress.completed(Err(report)))
-                })
-                .collect();
-            return Ok((None, errors));
-        }
-    };
+    scopes: &mut Scopes<'context>,
+) -> Result<Option<Loaded<'context>>> {
+    let mut source = engine::result(config.load(id), "could not load dependency source")?;
     let effective = source.replaced_source_id();
     let remote = (effective.is_remote_registry() || effective.is_git())
         && effective.url().scheme() != "file";
     if remote && !config.gctx().network_allowed() {
-        let skipped = group
-            .into_iter()
-            .map(|package| (package, progress.completed(Ok(None))))
-            .collect();
-        return Ok((None, skipped));
+        return Ok(None);
     }
     source.set_quiet(true);
     source.invalidate_cache();
-    let shared = if id.is_remote_registry() && effective.is_sparse() {
-        scopes.borrow_mut().queries(config.gctx())?
-    } else {
-        None
-    };
-    let reusable = shared.is_some();
-    let active: Box<dyn Source + 'context> = match shared {
-        Some(queries) => Box::new(Sparse::new(source, queries)),
-        None => source,
+    if id.is_remote_registry()
+        && effective.is_sparse()
+        && let Some(queries) = scopes.queries(config.gctx())?
+    {
+        return Ok(Some((Box::new(Sparse::new(source, queries)), true)));
+    }
+    Ok(Some((source, false)))
+}
+#[expect(
+    clippy::future_not_send,
+    reason = "Cargo sources run on the calling thread"
+)]
+async fn query_group<'plan, 'context>(
+    source: Result<Option<Loaded<'context>>>,
+    group: Vec<&'plan Package>,
+    progress: &Phase,
+) -> (Option<Box<dyn Source + 'context>>, Vec<Checked<'plan>>) {
+    let (active, reusable) = match source {
+        Ok(Some(loaded)) => loaded,
+        unavailable => {
+            let cause = unavailable.err().map(|error| format!("{error:?}"));
+            let checks = group
+                .into_iter()
+                .map(|package| {
+                    let result = cause.as_ref().map_or(Ok(None), |message| {
+                        Err(Report::new(Failure("could not query dependency source"))
+                            .attach(message.clone()))
+                    });
+                    (package, progress.completed(result))
+                })
+                .collect();
+            return (None, checks);
+        }
     };
     let reference = &*active;
     let checks = join_all(group.into_iter().map(|package| async move {
@@ -139,7 +138,7 @@ async fn query_group<'plan, 'context>(
         (package, progress.completed(result.map(Some)))
     }))
     .await;
-    Ok((reusable.then_some(active), checks))
+    (reusable.then_some(active), checks)
 }
 #[expect(
     clippy::future_not_send,

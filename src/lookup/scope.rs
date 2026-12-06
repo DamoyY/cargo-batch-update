@@ -7,7 +7,7 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
-pub(super) struct Scopes<'context> {
+pub(crate) struct Scopes<'context> {
     groups: HashMap<Scope<'context>, Rc<Queries>>,
     external_credentials: bool,
 }
@@ -44,7 +44,10 @@ impl<'context> Scopes<'context> {
             }),
         }
     }
-    pub fn queries(&mut self, context: &'context GlobalContext) -> Result<Option<Rc<Queries>>> {
+    pub(super) fn queries(
+        &mut self,
+        context: &'context GlobalContext,
+    ) -> Result<Option<Rc<Queries>>> {
         if self.external_credentials
             || !context.network_allowed()
             || context.cli_unstable().no_index_update

@@ -21,6 +21,27 @@ pub(super) fn write_fixture(folder: &Path, path: &str, text: &str) -> io::Result
     fs::create_dir_all(output.parent().expect("fixture path has a parent"))?;
     fs::write(output, text)
 }
+pub(super) fn vendor(
+    folder: &Path,
+    name: &str,
+    version: &str,
+    dependencies: &str,
+) -> io::Result<()> {
+    let directory = format!("vendor/{name}-{version}");
+    write_fixture(
+        folder,
+        &format!("{directory}/Cargo.toml"),
+        &format!(
+            "[package]\nname = '{name}'\nversion = '{version}'\nedition = '2024'\n[dependencies]\n{dependencies}\n"
+        ),
+    )?;
+    write_fixture(folder, &format!("{directory}/src/lib.rs"), "")?;
+    write_fixture(
+        folder,
+        &format!("{directory}/.cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    )
+}
 pub(super) fn locked_version(lock: &Lockfile, name: &str) -> String {
     lock.packages
         .iter()

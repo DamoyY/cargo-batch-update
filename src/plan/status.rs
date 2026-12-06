@@ -1,3 +1,4 @@
+use super::check::MemberLocks;
 use crate::{
     Failure, Result,
     lookup::{Observation, versions},
@@ -11,6 +12,7 @@ pub(super) fn inspect(
     manifest: &Manifest<'_>,
     declaration: &Declaration,
     snapshot: &Observation,
+    locked: &MemberLocks,
     incompatible: bool,
     verbose: bool,
 ) -> Result<(Option<String>, Option<String>)> {
@@ -31,12 +33,12 @@ pub(super) fn inspect(
             );
             (
                 verbose.then(|| {
-                    let locked = locks(inventory, manifest, declaration);
+                    let versions = locks(inventory, manifest, declaration, locked);
                     let available = latest.map_or_else(
                         || "no eligible stable release".to_owned(),
                         |release| format!("latest eligible {}", release.version),
                     );
-                    format!("requires {}, {locked}, {available}", requirement.text)
+                    format!("requires {}, {versions}, {available}", requirement.text)
                 }),
                 latest.and_then(|release| versions::upgrade(requirement, &release.version)),
             )
@@ -44,8 +46,8 @@ pub(super) fn inspect(
         Observation::Git(current) => (
             verbose.then(|| {
                 let source = declaration.package.source;
-                let locked = locks(inventory, manifest, declaration);
-                format!("{source}, {locked}, Git reference {current}")
+                let versions = locks(inventory, manifest, declaration, locked);
+                format!("{source}, {versions}, Git reference {current}")
             }),
             None,
         ),
@@ -70,7 +72,12 @@ pub(super) fn inspect(
     };
     Ok((status, replacement))
 }
-fn locks(inventory: &Inventory<'_>, manifest: &Manifest<'_>, declaration: &Declaration) -> String {
+fn locks(
+    inventory: &Inventory<'_>,
+    manifest: &Manifest<'_>,
+    declaration: &Declaration,
+    locked: &MemberLocks,
+) -> String {
     let mut values = BTreeSet::new();
     let source = declaration.package.source;
     let shared = declaration.section == Section::Workspace;
@@ -88,7 +95,7 @@ fn locks(inventory: &Inventory<'_>, manifest: &Manifest<'_>, declaration: &Decla
         let Some(member) = owner.member else {
             continue;
         };
-        for dependency in &member.locked {
+        for dependency in locked.get(&member.id).into_iter().flatten() {
             let locked_source = dependency.source_id();
             if dependency.name().as_str() != declaration.package.name
                 || !(source == locked_source

@@ -17,29 +17,29 @@ impl Snapshot {
     pub fn verify(&self) -> Result<()> {
         verify(&self.path, self.contents.as_deref())
     }
-    pub fn destination(&self) -> Result<PathBuf> {
-        let mut ancestor = self.path.as_path();
-        loop {
-            match fs::canonicalize(ancestor) {
-                Ok(path) => {
-                    let remaining = self.path.strip_prefix(ancestor).map_err(|error| {
-                        Report::new(error)
-                            .change_context(Failure("could not identify lockfile destination"))
-                    })?;
-                    return Ok(if remaining.as_os_str().is_empty() {
-                        path
-                    } else {
-                        path.join(remaining)
-                    });
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    ancestor = projects::parent(ancestor)?;
-                }
-                Err(error) => {
-                    return Err(Report::new(error)
-                        .change_context(Failure("could not identify lockfile destination"))
-                        .attach(self.path.display().to_string()));
-                }
+}
+pub(super) fn destination(path: &Path) -> Result<PathBuf> {
+    let mut ancestor = path;
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(base) => {
+                let remaining = path.strip_prefix(ancestor).map_err(|error| {
+                    Report::new(error)
+                        .change_context(Failure("could not identify file destination"))
+                })?;
+                return Ok(if remaining.as_os_str().is_empty() {
+                    base
+                } else {
+                    base.join(remaining)
+                });
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                ancestor = projects::parent(ancestor)?;
+            }
+            Err(error) => {
+                return Err(Report::new(error)
+                    .change_context(Failure("could not identify file destination"))
+                    .attach(path.display().to_string()));
             }
         }
     }

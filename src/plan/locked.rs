@@ -1,9 +1,42 @@
 use super::write::FileEdit;
-use crate::output::Output;
+use crate::{Failure, Result, engine, files::Snapshot, output::Output, projects::Workspace};
 use alloc::collections::{BTreeMap, BTreeSet};
-use cargo::{resolver::Resolve, workspace::SourceId};
+use cargo::{
+    ops,
+    resolver::Resolve,
+    workspace::{SourceId, Workspace as CargoWorkspace},
+};
 use console::style;
+use error_stack::Report;
 use std::path::PathBuf;
+pub(super) struct Previous {
+    pub snapshot: Snapshot,
+    pub resolved: Option<Resolve>,
+}
+impl Previous {
+    pub fn read(workspace: &Workspace, native: &CargoWorkspace<'_>) -> Result<Self> {
+        let engine = &workspace.engine;
+        engine.diagnose((|| {
+            let path = native.lock_root().as_path_unlocked().join("Cargo.lock");
+            if path != workspace.lock_path {
+                return Err(
+                    Report::new(Failure("Cargo lockfile path changed")).attach(format!(
+                        "{} → {}",
+                        workspace.lock_path.display(),
+                        path.display()
+                    )),
+                );
+            }
+            let snapshot = Snapshot::read(path)?;
+            let resolved = engine::result(
+                ops::load_pkg_lockfile(native),
+                "could not load Cargo resolution",
+            )?;
+            snapshot.verify()?;
+            Ok(Self { snapshot, resolved })
+        })())
+    }
+}
 pub(super) struct LockEdit {
     file: FileEdit,
     changes: Vec<Change>,

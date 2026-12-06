@@ -1,13 +1,14 @@
 use crate::{
     Failure, Result, files,
     lookup::Package,
-    output::Phase,
+    output::{Output, Phase, Summary},
     projects::{Member, Workspace},
 };
 use alloc::collections::BTreeMap;
 use cargo::workspace::Dependency;
 use core::{fmt, ops::Range};
 use error_stack::{Report, ResultExt as _};
+use rayon::prelude::*;
 use semver::{Version, VersionReq};
 use std::path::Path;
 use toml_edit::Item;
@@ -20,30 +21,34 @@ pub(super) struct Inventory<'workspace> {
 }
 impl Inventory<'_> {
     pub fn verify(&self) -> Result<()> {
-        for manifest in self.manifests.values() {
-            files::verify(manifest.path, Some(&manifest.contents))?;
-        }
-        self.workspace.lockfile.verify()
+        self.manifests
+            .par_iter()
+            .try_for_each(|(_, manifest)| files::verify(manifest.path, Some(&manifest.contents)))
     }
 }
-pub(super) fn read(workspaces: &[Workspace]) -> Result<Vec<Inventory<'_>>> {
+pub(super) fn read<'workspace>(
+    workspaces: &'workspace [Workspace],
+    output: &Output,
+    summary: &mut Summary,
+) -> Vec<Inventory<'workspace>> {
     let total = workspaces
         .iter()
         .map(|workspace| workspace.manifests.len())
         .sum();
     let progress = Phase::start("Read", total, "manifest");
-    workspaces
-        .iter()
+    let read: Vec<_> = workspaces
+        .par_iter()
         .map(|workspace| {
             let engine = &workspace.engine;
             let manifests = engine.diagnose(
                 workspace
                     .manifests
-                    .iter()
+                    .par_iter()
                     .map(|(path, member)| {
-                        let manifest =
-                            scan::read(path, member.as_ref(), workspace, engine.context())?;
-                        Ok((path.as_path(), progress.completed(manifest)))
+                        let result = scan::read(path, member.as_ref(), workspace, engine.context());
+                        progress
+                            .completed(result)
+                            .map(|manifest| (path.as_path(), manifest))
                     })
                     .collect(),
             )?;
@@ -51,6 +56,21 @@ pub(super) fn read(workspaces: &[Workspace]) -> Result<Vec<Inventory<'_>>> {
                 workspace,
                 manifests,
             })
+        })
+        .collect();
+    drop(progress);
+    workspaces
+        .iter()
+        .zip(read)
+        .filter_map(|(workspace, result)| match result {
+            Ok(inventory) => {
+                summary.manifests += inventory.manifests.len();
+                Some(inventory)
+            }
+            Err(error) => {
+                summary.workspace_failed(output, &workspace.root_manifest, &error);
+                None
+            }
         })
         .collect()
 }

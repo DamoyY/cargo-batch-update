@@ -1,4 +1,8 @@
-use super::{Edit, ManifestEdits, WorkspaceEdits, locked::LockEdit, patches};
+use super::{
+    Edit, ManifestEdits, WorkspaceEdits,
+    locked::{LockEdit, Previous},
+    patches,
+};
 use crate::{
     Failure, Result,
     engine::{self, Engine},
@@ -7,7 +11,7 @@ use crate::{
     projects,
 };
 use cargo::{
-    GlobalContext, ops,
+    ops,
     resolver::{CliFeatures, HasDevUnits, ResolveVersion},
     workspace::{Dependency, Workspace as CargoWorkspace},
 };
@@ -15,11 +19,14 @@ use error_stack::Report;
 use semver::VersionReq;
 pub(super) fn plan<'workspace>(
     edits: &WorkspaceEdits<'_, 'workspace>,
+    previous: &Previous,
     sources: Sources<'workspace>,
+    native: CargoWorkspace<'workspace>,
 ) -> Result<Option<LockEdit>> {
     let workspace = edits.inventory.workspace;
     let engine = &workspace.engine;
     edits.inventory.verify()?;
+    previous.snapshot.verify()?;
     let root_edits = edits.manifests.get(workspace.root_manifest.as_path());
     if let Some(changes) = root_edits
         && changes
@@ -29,44 +36,43 @@ pub(super) fn plan<'workspace>(
     {
         let mut patched = Engine::new(engine.context().cwd())?.with_proxy()?;
         patched.update(|context| patches::project(context, changes))?;
+        let patched_native = engine::workspace(&workspace.root_manifest, patched.context())?;
         return patched.diagnose(resolve_workspace(
             edits,
             root_edits,
-            patched.context(),
+            previous,
+            patched_native,
             Vec::new(),
         ));
     }
     engine.diagnose(resolve_workspace(
-        edits,
-        root_edits,
-        engine.context(),
-        sources,
+        edits, root_edits, previous, native, sources,
     ))
 }
 fn resolve_workspace<'context>(
     edits: &WorkspaceEdits<'_, '_>,
     root_edits: Option<&ManifestEdits<'_, '_>>,
-    context: &'context GlobalContext,
+    previous: &Previous,
+    mut native: CargoWorkspace<'context>,
     sources: Sources<'context>,
 ) -> Result<Option<LockEdit>> {
-    let workspace = edits.inventory.workspace;
-    let mut native = engine::workspace(&workspace.root_manifest, context)?;
     project_requirements(&mut native, edits, root_edits)?;
     let path = native.lock_root().as_path_unlocked().join("Cargo.lock");
-    if path != workspace.lockfile.path {
+    if path != previous.snapshot.path {
         return Err(Report::new(Failure(
             "Cargo lockfile path changed while planning the upgrade",
         ))
         .attach(format!(
             "{} → {}",
-            workspace.lockfile.path.display(),
+            previous.snapshot.path.display(),
             path.display()
         )));
     }
-    let previous = &workspace.lockfile.contents;
-    let resolved = workspace.resolved.as_ref();
+    let snapshot = &previous.snapshot;
+    let resolved = previous.resolved.as_ref();
     let mut registry = engine::result(native.package_registry(), "could not load Cargo sources")?;
-    if context
+    if native
+        .gctx()
         .get_env_os("__CARGO_TEST_DEPENDENCY_CONFUSION_VULNERABILITY_DO_NOT_USE_THIS")
         .is_none()
     {
@@ -91,11 +97,12 @@ fn resolve_workspace<'context>(
         ops::resolve_to_string(&native, &next),
         "could not encode Cargo.lock",
     )?;
-    if previous
+    if snapshot
+        .contents
         .as_deref()
-        .is_some_and(|snapshot| snapshot.lines().eq(contents.lines()))
+        .is_some_and(|original| original.lines().eq(contents.lines()))
     {
-        workspace.lockfile.verify()?;
+        snapshot.verify()?;
         return Ok(None);
     }
     let version = ResolveVersion::with_rust_version(native.lowest_rust_version());
@@ -108,10 +115,10 @@ fn resolve_workspace<'context>(
     } else {
         contents
     };
-    workspace.lockfile.verify()?;
+    snapshot.verify()?;
     Ok(Some(LockEdit::new(
         path,
-        previous.clone(),
+        snapshot.contents.clone(),
         updated,
         resolved,
         &next,

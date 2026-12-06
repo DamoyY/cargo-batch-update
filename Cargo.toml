@@ -116,6 +116,7 @@ hyper-util = { git = "https://github.com/hyperium/hyper-util", default-features 
     "client-proxy-system",
 ] }
 indicatif = { git = "https://github.com/console-rs/indicatif" }
+rayon = { git = "https://github.com/rayon-rs/rayon" }
 semver = { git = "https://github.com/dtolnay/semver" }
 snmalloc-rs = { git = "https://github.com/microsoft/snmalloc", features = [
     "native-cpu",

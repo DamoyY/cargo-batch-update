@@ -1,76 +1,121 @@
 use super::{Edit, ManifestEdits, WorkspaceEdits, status};
 use crate::{
     Failure,
-    lookup::{Checks, Lookup},
-    manifest::{Inventory, Manifest},
+    lookup::{Checks, Package},
+    manifest::{Declaration, Inventory, Manifest},
     output::{self, Output, Phase, Summary},
 };
+use alloc::collections::BTreeMap;
+use cargo::{resolver::Resolve, workspace::PackageId};
 use error_stack::Report;
-pub(super) fn all<'plan, 'workspace>(
-    results: &[Lookup<'plan, 'workspace>],
-    incompatible: bool,
-    output: &Output,
-    summary: &mut Summary,
-) -> Vec<WorkspaceEdits<'plan, 'workspace>> {
-    let total = results
-        .iter()
-        .flat_map(|entry| entry.inventory.manifests.values())
-        .map(|file| file.declarations.len())
-        .sum();
-    let progress = Phase::start("Check", total, "declaration");
-    results
-        .iter()
-        .map(|entry| {
-            let inventory = entry.inventory;
-            let checks = &entry.checks;
-            let path = output.path(&inventory.workspace.root_manifest);
-            progress.suspend(|| {
-                for (package, error) in checks.failures() {
-                    output::failure(
-                        Some(format_args!(
-                            "{} ({}) in {path}",
-                            package.name, package.source
-                        )),
-                        error,
-                    );
-                }
-            });
-            let manifests = inventory
-                .manifests
-                .values()
-                .filter_map(|manifest| {
-                    let edits = check_manifest(
-                        inventory,
-                        manifest,
-                        checks,
-                        incompatible,
-                        output,
-                        summary,
-                        &progress,
-                    );
-                    (!edits.is_empty())
-                        .then_some((manifest.path, ManifestEdits { manifest, edits }))
-                })
-                .collect();
-            WorkspaceEdits {
-                inventory,
-                manifests,
-            }
-        })
-        .collect()
+use rayon::prelude::*;
+use std::path::Path;
+pub(super) type MemberLocks = BTreeMap<PackageId, Vec<PackageId>>;
+pub(super) struct Diagnostics<'plan> {
+    lookups: usize,
+    lookup_errors: Vec<(&'plan Package, Report<Failure>)>,
+    reports: Vec<ManifestReport<'plan>>,
 }
-fn check_manifest<'manifest>(
-    inventory: &Inventory<'_>,
-    manifest: &'manifest Manifest<'_>,
-    checks: &Checks<'_>,
+#[derive(Default)]
+struct ManifestReport<'plan> {
+    checked: usize,
+    skipped: usize,
+    failed: usize,
+    notes: Vec<(&'plan Declaration, String)>,
+    errors: Vec<(&'plan Declaration, Report<Failure>)>,
+}
+impl Diagnostics<'_> {
+    pub fn failed(&self) -> bool {
+        self.reports.iter().any(|report| report.failed != 0)
+    }
+    pub fn print(&self, inventory: &Inventory<'_>, output: &Output, summary: &mut Summary) {
+        summary.lookups += self.lookups;
+        let root = output.path(&inventory.workspace.root_manifest);
+        for entry in &self.lookup_errors {
+            let package = entry.0;
+            output::failure(
+                Some(format_args!(
+                    "{} ({}) in {root}",
+                    package.name, package.source
+                )),
+                &entry.1,
+            );
+        }
+        for (manifest, report) in inventory.manifests.values().zip(&self.reports) {
+            summary.checked += report.checked;
+            summary.skipped += report.skipped;
+            summary.failed_checks += report.failed;
+            output.details(manifest.path, &report.notes);
+            let path = output.path(manifest.path);
+            for entry in &report.errors {
+                output::failure(Some(format_args!("{path}  {}", entry.0)), &entry.1);
+            }
+        }
+    }
+}
+pub(super) fn inspect<'plan, 'workspace>(
+    inventory: &'plan Inventory<'workspace>,
+    checks: Checks<'plan>,
+    locked: &MemberLocks,
     incompatible: bool,
-    output: &Output,
-    summary: &mut Summary,
+    verbose: bool,
     progress: &Phase,
-) -> Vec<Edit<'manifest>> {
+) -> (WorkspaceEdits<'plan, 'workspace>, Diagnostics<'plan>) {
+    let manifests: Vec<_> = inventory.manifests.values().collect();
+    let assessed: Vec<_> = manifests
+        .par_iter()
+        .map(|&manifest| {
+            let (edits, report) =
+                assess(inventory, manifest, &checks, locked, incompatible, verbose);
+            progress.advance_by(manifest.declarations.len());
+            (edits, report)
+        })
+        .collect();
+    let lookups = checks.len();
+    let mut diagnostics = Diagnostics {
+        lookups,
+        lookup_errors: checks.into_failures().collect(),
+        reports: Vec::with_capacity(assessed.len()),
+    };
+    let edits = assessed
+        .into_iter()
+        .filter_map(|(edits, report)| {
+            diagnostics.reports.push(report);
+            let path: &Path = edits.manifest.path;
+            (!edits.edits.is_empty()).then_some((path, edits))
+        })
+        .collect();
+    (
+        WorkspaceEdits {
+            inventory,
+            manifests: edits,
+        },
+        diagnostics,
+    )
+}
+pub(super) fn member_locks(inventory: &Inventory<'_>, previous: Option<&Resolve>) -> MemberLocks {
+    previous.map_or_else(BTreeMap::new, |resolve| {
+        inventory
+            .manifests
+            .values()
+            .filter_map(|manifest| {
+                let id = manifest.member?.id;
+                let dependencies = resolve.deps(id).map(|(dependency, _)| dependency).collect();
+                Some((id, dependencies))
+            })
+            .collect()
+    })
+}
+fn assess<'plan, 'workspace>(
+    inventory: &'plan Inventory<'workspace>,
+    manifest: &'plan Manifest<'workspace>,
+    checks: &Checks<'_>,
+    locked: &MemberLocks,
+    incompatible: bool,
+    verbose: bool,
+) -> (ManifestEdits<'plan, 'workspace>, ManifestReport<'plan>) {
     let mut edits = Vec::new();
-    let mut notes = Vec::new();
-    let mut errors = Vec::new();
+    let mut report = ManifestReport::default();
     for declaration in &manifest.declarations {
         #[expect(
             clippy::pattern_type_mismatch,
@@ -82,13 +127,14 @@ fn check_manifest<'manifest>(
                 manifest,
                 declaration,
                 observation,
+                locked,
                 incompatible,
-                output.verbose(),
+                verbose,
             ) {
                 Ok((note, candidate)) => {
-                    summary.checked += 1;
+                    report.checked += 1;
                     if let Some(detail) = note {
-                        notes.push((declaration, detail));
+                        report.notes.push((declaration, detail));
                     }
                     if let Some((replacement, requirement)) =
                         candidate.zip(declaration.version.as_ref())
@@ -101,40 +147,30 @@ fn check_manifest<'manifest>(
                     }
                 }
                 Err(error) => {
-                    summary.failed += 1;
-                    errors.push((declaration, error));
+                    report.failed += 1;
+                    report.errors.push((declaration, error));
                 }
             },
             Some(Err(_)) => {
-                summary.failed += 1;
-                if output.verbose() {
-                    notes.push((declaration, "lookup failed".to_owned()));
+                report.failed += 1;
+                if verbose {
+                    report.notes.push((declaration, "lookup failed".to_owned()));
                 }
             }
             Some(Ok(None)) => {
-                summary.skipped += 1;
-                if output.verbose() {
-                    notes.push((declaration, "offline".to_owned()));
+                report.skipped += 1;
+                if verbose {
+                    report.notes.push((declaration, "offline".to_owned()));
                 }
             }
             None => {
-                summary.failed += 1;
-                errors.push((
+                report.failed += 1;
+                report.errors.push((
                     declaration,
                     Report::new(Failure("missing dependency lookup")),
                 ));
             }
         }
-        progress.advance();
     }
-    if !notes.is_empty() || !errors.is_empty() {
-        progress.suspend(|| {
-            output.details(manifest.path, &notes);
-            let path = output.path(manifest.path);
-            for (declaration, error) in errors {
-                output::failure(Some(format_args!("{path}  {declaration}")), &error);
-            }
-        });
-    }
-    edits
+    (ManifestEdits { manifest, edits }, report)
 }

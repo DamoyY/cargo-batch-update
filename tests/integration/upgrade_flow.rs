@@ -1,6 +1,6 @@
-use super::fixture::{batch_command, write_fixture};
+use super::fixture::{batch_command, vendor, write_fixture};
 use core::error::Error;
-use std::{fs, path::Path};
+use std::fs;
 const PROJECT: &str = "\
 [package]
 name = 'project'
@@ -87,7 +87,13 @@ fn rejects_workspaces_with_the_same_lockfile_destination() -> Result<(), Box<dyn
         )?;
         write_fixture(folder, &format!("{name}/src/lib.rs"), "")?;
     }
-    let output = batch_command(folder).args(["first", "second"]).output()?;
+    write_fixture(folder, "independent/Cargo.toml", PROJECT)?;
+    write_fixture(folder, "independent/src/lib.rs", "")?;
+    write_fixture(folder, "independent/.cargo/config.toml", CONFIG)?;
+    vendor(&folder.join("independent"), "bridge", "1.1.0", "")?;
+    let output = batch_command(folder)
+        .args(["first", "independent", "second"])
+        .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
@@ -95,22 +101,94 @@ fn rejects_workspaces_with_the_same_lockfile_destination() -> Result<(), Box<dyn
         "{stderr}"
     );
     assert!(!folder.join("locks").exists());
+    assert!(folder.join("independent/locks/Cargo.lock").is_file());
     fixture.close()?;
     Ok(())
 }
-fn vendor(folder: &Path, name: &str, version: &str, dependencies: &str) -> std::io::Result<()> {
-    let directory = format!("vendor/{name}-{version}");
-    write_fixture(
-        folder,
-        &format!("{directory}/Cargo.toml"),
-        &format!(
-            "[package]\nname = '{name}'\nversion = '{version}'\nedition = '2024'\n[dependencies]\n{dependencies}\n"
-        ),
-    )?;
-    write_fixture(folder, &format!("{directory}/src/lib.rs"), "")?;
-    write_fixture(
-        folder,
-        &format!("{directory}/.cargo-checksum.json"),
-        r#"{"files":{},"package":null}"#,
-    )
+#[test]
+fn upgrades_healthy_workspaces_in_a_batch_with_failures() -> Result<(), Box<dyn Error>> {
+    let fixture = tempfile::tempdir()?;
+    let folder = fixture.path();
+    for name in [
+        "healthy",
+        "bad-lock",
+        "bad-lookup",
+        "unresolvable",
+        "read-only",
+    ] {
+        let project = folder.join(name);
+        write_fixture(&project, "Cargo.toml", PROJECT)?;
+        write_fixture(&project, "src/lib.rs", "")?;
+        write_fixture(&project, ".cargo/config.toml", CONFIG)?;
+        if name != "bad-lookup" {
+            let dependencies = if name == "unresolvable" {
+                "absent = '1'"
+            } else {
+                ""
+            };
+            vendor(&project, "bridge", "1.1.0", dependencies)?;
+        }
+    }
+    let corrupt = folder.join("bad-lock");
+    write_fixture(&corrupt, "Cargo.toml", &PROJECT.replace("1.0.0", "1.0.1"))?;
+    write_fixture(&corrupt, "locks/Cargo.lock", "invalid TOML")?;
+    let read_only_manifest = folder.join("read-only/Cargo.toml");
+    let writable = fs::metadata(&read_only_manifest)?.permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&read_only_manifest, read_only)?;
+    let run = batch_command(folder)
+        .args([
+            "missing",
+            "bad-lock",
+            "healthy",
+            "bad-lookup",
+            "unresolvable",
+            "read-only",
+            "--list",
+            "missing.txt",
+        ])
+        .output();
+    fs::set_permissions(&read_only_manifest, writable)?;
+    let output = run?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    let warning = stderr
+        .find("inconsistent version requirements for bridge")
+        .unwrap();
+    assert!(warning < stderr.find("Resolve ").unwrap(), "{stderr}");
+    for message in [
+        "could not read project list",
+        "could not resolve path",
+        "could not load Cargo resolution",
+        "dependency checks failed",
+        "could not resolve upgraded dependencies",
+        "project file is read-only",
+    ] {
+        assert!(stderr.contains(message), "{message}\n{stderr}");
+    }
+    assert!(stdout.contains("Partially updated"), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("2 failed inputs") && stdout.contains("4 failed workspaces"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("healthy/Cargo.toml"))?,
+        PROJECT.replace("1.0.0", "1.1.0")
+    );
+    assert!(folder.join("healthy/locks/Cargo.lock").is_file());
+    for name in ["bad-lookup", "unresolvable", "read-only"] {
+        assert_eq!(
+            fs::read_to_string(folder.join(name).join("Cargo.toml"))?,
+            PROJECT
+        );
+        assert!(!folder.join(name).join("locks/Cargo.lock").exists());
+    }
+    assert_eq!(
+        fs::read_to_string(corrupt.join("locks/Cargo.lock"))?,
+        "invalid TOML"
+    );
+    fixture.close()?;
+    Ok(())
 }

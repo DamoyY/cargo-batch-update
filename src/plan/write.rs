@@ -1,6 +1,7 @@
 use super::Edit;
 use crate::{Failure, Result, files::verify, manifest::Manifest, projects};
 use error_stack::{Report, ResultExt as _};
+use rayon::prelude::*;
 use std::{
     fs,
     io::Write as _,
@@ -38,9 +39,9 @@ pub(super) fn manifest_edit(manifest: &Manifest<'_>, edits: &[Edit<'_>]) -> Resu
         contents,
     })
 }
-pub(super) fn apply(edits: &[&FileEdit], completed: &impl Fn()) -> Result<()> {
+pub(super) fn apply(edits: &[&FileEdit]) -> Result<()> {
     let prepared = edits
-        .iter()
+        .par_iter()
         .map(|&edit| {
             verify(&edit.path, edit.previous.as_deref())?;
             stage(&edit.path, edit.previous.is_some(), &edit.contents)
@@ -64,7 +65,6 @@ pub(super) fn apply(edits: &[&FileEdit], completed: &impl Fn()) -> Result<()> {
             return Err(failure.change_context(Failure("could not apply upgrade plan")));
         }
         applied.push(edit);
-        completed();
     }
     Ok(())
 }

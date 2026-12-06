@@ -1,13 +1,18 @@
 use crate::{Failure, Result};
+use alloc::sync::Arc;
 use cargo::{CargoResult, GlobalContext, context::cargo_home, workspace::Workspace};
 use cargo_util_terminal::{Shell, Verbosity};
 use error_stack::{Report, ResultExt as _};
 use hyper_util::client::proxy::matcher::Matcher;
-use std::{env, io, path::Path, sync::mpsc};
-struct Diagnostics(mpsc::Sender<Vec<u8>>);
+use std::{env, io, path::Path, sync::Mutex};
+#[derive(Clone, Default)]
+struct Diagnostics(Arc<Mutex<Vec<u8>>>);
 impl io::Write for Diagnostics {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.send(buf.to_vec()).map_err(io::Error::other)?;
+        self.0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -19,13 +24,13 @@ pub(super) fn result<T>(result: CargoResult<T>, context: &'static str) -> Result
 }
 pub(super) struct Engine {
     context: GlobalContext,
-    messages: mpsc::Receiver<Vec<u8>>,
+    messages: Diagnostics,
 }
 impl Engine {
     pub fn new(root: &Path) -> Result<Self> {
         let home = result(cargo_home(root), "could not locate Cargo home")?;
-        let (writer, messages) = mpsc::channel();
-        let mut shell = Shell::from_write(Box::new(Diagnostics(writer)));
+        let messages = Diagnostics::default();
+        let mut shell = Shell::from_write(Box::new(messages.clone()));
         shell.set_verbosity(Verbosity::Quiet);
         let mut context = GlobalContext::new(shell, root.to_path_buf(), home);
         let configured = result(
@@ -64,12 +69,13 @@ impl Engine {
         self.diagnose(outcome)
     }
     pub fn diagnose<T>(&self, outcome: Result<T>) -> Result<T> {
-        if outcome.is_ok() {
-            for _message in self.messages.try_iter() {}
-        }
+        let mut bytes = self.messages.0.lock().map_err(|error| {
+            Report::new(Failure("could not read Cargo diagnostics")).attach(error.to_string())
+        })?;
+        let messages = core::mem::take(&mut *bytes);
+        drop(bytes);
         outcome.map_err(|error| {
-            let bytes = self.messages.try_iter().flatten().collect::<Vec<_>>();
-            let diagnostics = String::from_utf8_lossy(&bytes);
+            let diagnostics = String::from_utf8_lossy(&messages);
             if diagnostics.trim().is_empty() {
                 error
             } else {

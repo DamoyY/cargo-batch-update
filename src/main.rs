@@ -62,7 +62,20 @@ fn main() -> ExitCode {
 }
 fn run(options: Options) -> Result<ExitCode> {
     let output = output::Output::new(options.verbose)?;
-    let workspaces = projects::discover(options.projects, options.list.as_deref())?;
-    let inventories = manifest::read(&workspaces)?;
-    plan::execute(&inventories, options.dry_run, options.incompatible, &output)
+    let mut summary = output::Summary::default();
+    let workspaces = projects::discover(
+        options.projects,
+        options.list.as_deref(),
+        &output,
+        &mut summary,
+    );
+    let inventories = manifest::read(&workspaces, &output, &mut summary);
+    plan::execute(
+        &inventories,
+        options.dry_run,
+        options.incompatible,
+        &output,
+        &mut summary,
+    );
+    Ok(summary.finish(options.dry_run))
 }

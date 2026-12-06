@@ -1,16 +1,18 @@
 use crate::{
-    Result, lookup,
+    Failure, Result,
+    files::{self, Snapshot},
     manifest::{Declaration, Inventory, Manifest, Requirement},
     output::{Output, Phase, Summary},
 };
 use alloc::collections::BTreeMap;
-use error_stack::ResultExt as _;
+use error_stack::Report;
+use rayon::prelude::*;
 use std::path::Path;
-use std::process::ExitCode;
 mod check;
 mod locked;
 mod patches;
 mod resolve;
+mod schedule;
 mod status;
 mod write;
 struct ManifestEdits<'manifest, 'workspace> {
@@ -26,79 +28,98 @@ pub(super) struct Edit<'manifest> {
     pub requirement: &'manifest Requirement,
     pub replacement: String,
 }
+struct Upgrade<'plan, 'workspace> {
+    edits: WorkspaceEdits<'plan, 'workspace>,
+    lock: Option<locked::LockEdit>,
+    snapshot: Snapshot,
+}
+impl Upgrade<'_, '_> {
+    fn file_count(&self) -> usize {
+        self.edits.manifests.len() + usize::from(self.lock.is_some())
+    }
+    fn apply(&self) -> Result<()> {
+        let inventory = self.edits.inventory;
+        let (manifests, verified) = rayon::join(
+            || {
+                self.edits
+                    .manifests
+                    .par_iter()
+                    .map(|(_, edit)| write::manifest_edit(edit.manifest, &edit.edits))
+                    .collect::<Result<Vec<_>>>()
+            },
+            || {
+                inventory.verify()?;
+                self.snapshot.verify()?;
+                let destination = files::destination(&self.snapshot.path)?;
+                if destination != inventory.workspace.lock_destination {
+                    return Err(Report::new(Failure("Cargo lockfile destination changed"))
+                        .attach(self.snapshot.path.display().to_string()));
+                }
+                Ok(())
+            },
+        );
+        verified?;
+        let manifest_files = manifests?;
+        let files = manifest_files
+            .iter()
+            .chain(self.lock.iter().map(locked::LockEdit::file))
+            .collect::<Vec<_>>();
+        write::apply(&files)
+    }
+    fn print(&self, output: &Output, summary: &mut Summary) {
+        for change in self.edits.manifests.values() {
+            output.changes(change.manifest.path, &change.edits);
+            summary.changes += change.edits.len();
+        }
+        if let Some(lock) = self.lock.as_ref() {
+            lock.print(output);
+            summary.changed_lockfiles += 1;
+        }
+        summary.changed_files += self.edits.manifests.len();
+        summary.completed_workspaces += 1;
+    }
+}
 pub(super) fn execute(
     inventories: &[Inventory<'_>],
     dry_run: bool,
     incompatible: bool,
     output: &Output,
-) -> Result<ExitCode> {
+    summary: &mut Summary,
+) {
     status::warn_on_mismatch(
         inventories
             .iter()
             .flat_map(|inventory| inventory.manifests.values()),
         output,
     );
-    let results = lookup::fetch(inventories)?;
-    let mut summary = Summary {
-        manifests: inventories
-            .iter()
-            .map(|inventory| inventory.manifests.len())
-            .sum(),
-        lookups: results.iter().map(|entry| entry.checks.len()).sum(),
-        ..Summary::default()
-    };
-    let workspaces = check::all(&results, incompatible, output, &mut summary);
-    if summary.failed != 0 {
-        summary.print("Blocked");
-        return Ok(ExitCode::FAILURE);
-    }
-    let locking = Phase::start("Lock", workspaces.len(), "workspace");
-    let mut lockfiles = Vec::new();
-    for (workspace, result) in workspaces.iter().zip(results) {
-        let path = &workspace.inventory.workspace.root_manifest;
-        let lock_edit = resolve::plan(workspace, result.sources)
-            .attach_with(|| output.path(path).to_string())?;
-        if let Some(lockfile) = lock_edit {
-            lockfiles.push(lockfile);
+    let upgrades = schedule::plan(inventories, incompatible, output, summary);
+    if dry_run {
+        for upgrade in upgrades {
+            upgrade.print(output, summary);
         }
-        locking.advance();
+        return;
     }
-    drop(locking);
-    let edits: Vec<_> = workspaces
-        .iter()
-        .flat_map(|workspace| workspace.manifests.values())
+    let writing = Phase::start(
+        "Write",
+        upgrades.iter().map(Upgrade::file_count).sum(),
+        "file",
+    );
+    let applied: Vec<_> = upgrades
+        .par_iter()
+        .map(|upgrade| {
+            let result = upgrade.apply();
+            writing.advance_by(upgrade.file_count());
+            result
+        })
         .collect();
-    if !dry_run {
-        let manifest_files = edits
-            .iter()
-            .map(|edit| write::manifest_edit(edit.manifest, &edit.edits))
-            .collect::<Result<Vec<_>>>()?;
-        let files = manifest_files
-            .iter()
-            .chain(lockfiles.iter().map(locked::LockEdit::file))
-            .collect::<Vec<_>>();
-        for inventory in inventories {
-            inventory.verify()?;
+    drop(writing);
+    for (upgrade, result) in upgrades.into_iter().zip(applied) {
+        match result {
+            Ok(()) => upgrade.print(output, summary),
+            Err(error) => {
+                let root = &upgrade.edits.inventory.workspace.root_manifest;
+                summary.workspace_failed(output, root, &error);
+            }
         }
-        let writing = Phase::start("Write", files.len(), "file");
-        write::apply(&files, &|| writing.advance())?;
     }
-    for change in &edits {
-        output.changes(change.manifest.path, &change.edits);
-        summary.changes += change.edits.len();
-    }
-    for lockfile in &lockfiles {
-        lockfile.print(output);
-    }
-    summary.changed_files = edits.len();
-    summary.changed_lockfiles = lockfiles.len();
-    let state = if dry_run {
-        "Dry run"
-    } else if edits.is_empty() && lockfiles.is_empty() {
-        "No changes"
-    } else {
-        "Updated"
-    };
-    summary.print(state);
-    Ok(ExitCode::SUCCESS)
 }

@@ -1,9 +1,15 @@
 use super::quantity;
 use core::time::Duration;
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 pub(crate) struct Phase(Option<ProgressBar>);
 impl Phase {
     pub fn start(label: &'static str, total: usize, unit: &str) -> Self {
+        Self::draw(None, label, total, unit)
+    }
+    pub fn concurrent(bars: &MultiProgress, label: &'static str, total: usize, unit: &str) -> Self {
+        Self::draw(Some(bars), label, total, unit)
+    }
+    fn draw(bars: Option<&MultiProgress>, label: &'static str, total: usize, unit: &str) -> Self {
         if total == 0 {
             return Self(None);
         }
@@ -13,40 +19,38 @@ impl Phase {
             return Self(None);
         }
         let bar = ProgressBar::with_draw_target(Some(total.try_into().unwrap()), target);
+        let attached = if let Some(group) = bars {
+            group.add(bar)
+        } else {
+            bar
+        };
         let appearance = ProgressStyle::with_template(
             "{prefix:<8.bold} {spinner.cyan} {pos}/{len} {msg}  {bar:12.cyan/blue}  {elapsed}",
         )
         .unwrap()
         .tick_strings(&["◐", "◓", "◑", "◒", " "])
         .progress_chars("━╸─");
-        bar.set_style(appearance);
-        bar.set_prefix(label);
-        bar.set_message(if total == 1 {
+        attached.set_style(appearance);
+        attached.set_prefix(label);
+        attached.set_message(if total == 1 {
             unit.to_owned()
         } else {
             format!("{unit}s")
         });
-        bar.enable_steady_tick(Duration::from_millis(100));
-        Self(Some(bar))
+        attached.enable_steady_tick(Duration::from_millis(100));
+        Self(Some(attached))
     }
     pub fn advance(&self) {
+        self.advance_by(1);
+    }
+    pub fn advance_by(&self, count: usize) {
         if let Some(bar) = self.0.as_ref() {
-            bar.inc(1);
+            bar.inc(count.try_into().unwrap());
         }
     }
     pub fn completed<T>(&self, value: T) -> T {
         self.advance();
         value
-    }
-    pub fn suspend<F>(&self, print: F)
-    where
-        F: FnOnce(),
-    {
-        if let Some(bar) = self.0.as_ref() {
-            bar.suspend(print);
-        } else {
-            print();
-        }
     }
 }
 impl Drop for Phase {
